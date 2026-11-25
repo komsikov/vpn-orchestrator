@@ -21,11 +21,15 @@ RUN apk add --no-cache \
         iproute2 \
         iptables \
         nftables \
+        dnsmasq-dnssec-nftset \
         iputils-ping \
         curl \
         ca-certificates \
         unzip \
         wireguard-tools
+
+# Исключения по доменам требуют сборку dnsmasq с nftset.
+RUN dnsmasq --version | grep -Eq '(^|[[:space:]])nftset([[:space:]]|$)'
 
 # AmneziaWG (awg + awg-quick) — сборка из исходников
 RUN apk add --no-cache git make gcc musl-dev linux-headers bash \

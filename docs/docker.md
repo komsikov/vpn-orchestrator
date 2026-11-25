@@ -102,6 +102,10 @@ services:
 
 Upstream-конфиги в образ не входят. Для WG/AWG имя файла обязано совпадать с именем интерфейса из конфига оркестратора, и в конфиге upstream-а нужен `Table = off` (см. [Конфигурация](configuration.md)).
 
+Для исключений положите `direct.txt` рядом с `config.toml` в уже смонтированный каталог `/etc/vpn-orchestrator` и включите `[routing.bypass]`. Образ содержит dnsmasq с `nftset`; дополнительных томов и публикации портов при `network_mode: host` не требуется. TCP/UDP 53 на VPN-адресе сервера должен быть свободен. Настройте клиентам этот адрес как DNS. Подробности и ограничения — в [конфигурации](configuration.md#исключения-из-upstream-vpn).
+
+Для доменов также нужен свободный TCP/UDP 53 на loopback-адресе `127.0.0.2`: там работает управляемый внутренний классификатор. Клиентам указывается только VPN-адрес сервера.
+
 ## Конфиг для Docker
 
 Копируйте [config.example.toml](https://github.com/komsikov/vpn-orchestrator/blob/main/config.example.toml) с учётом:

@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time;
 use tracing::{debug, error, info, warn};
 
+use crate::bypass::{BypassSetup, PreparedBypass};
 use crate::config::{Config, SpeedTestConfig, UpstreamConfig, UpstreamType};
 use crate::monitor::{self, Monitor, SharedMetrics, SwitchDecision, SwitchReason};
 use crate::nat::NatSetup;
@@ -98,6 +99,7 @@ pub struct UpstreamManager {
     failure_count: u32,
     routing: Option<Arc<RoutingSetup>>,
     nat: Option<NatSetup>,
+    bypass: Option<BypassSetup>,
     server_interface: String,
     server_subnet: String,
     use_nftables: bool,
@@ -154,6 +156,7 @@ impl UpstreamManager {
             .map(|c| create_upstream(c).map(Arc::new))
             .collect::<Result<Vec<_>>>()?;
 
+        let bypass = PreparedBypass::prepare(config).await?;
         let routing = RoutingSetup::apply(config).await?;
         let shared_metrics: SharedMetrics =
             std::sync::Arc::new(std::sync::Mutex::new(monitor::MetricsSnapshot::default()));
@@ -172,6 +175,7 @@ impl UpstreamManager {
             failure_count: 0,
             routing: Some(Arc::new(routing)),
             nat: None,
+            bypass: None,
             server_interface: config.server.interface.clone(),
             server_subnet: config.server.subnet.to_string(),
             use_nftables: config.nat.use_nftables,
@@ -230,6 +234,23 @@ impl UpstreamManager {
                   interval_secs = upstream.health_check_interval,
                   timeout_secs = upstream.health_check_timeout, threshold = upstream.failover_threshold,
                   "настройки обычного health-check");
+        }
+
+        if let Some(prepared) = bypass {
+            let routing = manager
+                .routing
+                .as_ref()
+                .context("маршрутизация исключений")?
+                .clone();
+            match BypassSetup::start(prepared, routing).await {
+                Ok(bypass) => manager.bypass = Some(bypass),
+                Err(error) => {
+                    return match manager.shutdown().await {
+                        Ok(()) => Err(error),
+                        Err(cleanup) => Err(error.context(format!("ошибка очистки: {cleanup:#}"))),
+                    };
+                }
+            }
         }
 
         for i in 0..manager.upstreams.len() {
@@ -856,6 +877,9 @@ impl UpstreamManager {
             }
         }
         let mut results = Vec::new();
+        if let Some(bypass) = self.bypass.take() {
+            results.push(bypass.shutdown().await.context("остановка исключений"));
+        }
         if let Some(task) = self.health_task.take() {
             task.abort();
         }

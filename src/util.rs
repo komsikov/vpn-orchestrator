@@ -167,10 +167,10 @@ async fn command_output_with_timeout(
 }
 
 #[cfg(unix)]
-struct ProcessGroup(i32);
+pub(crate) struct ProcessGroup(pub(crate) i32);
 #[cfg(unix)]
 impl ProcessGroup {
-    fn kill(&self) {
+    pub(crate) fn kill(&self) {
         // The child was spawned in its own process group, never the service's group.
         if self.0 > 0 {
             unsafe {

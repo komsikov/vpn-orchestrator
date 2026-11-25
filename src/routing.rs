@@ -26,6 +26,7 @@ pub struct RoutingConfig {
     pub route_table: u32,
     #[serde(default)]
     pub extra_prefixes: Vec<IpNetwork>,
+    pub bypass: Option<crate::bypass::BypassConfig>,
 }
 
 impl Default for RoutingConfig {
@@ -34,6 +35,7 @@ impl Default for RoutingConfig {
             enable_ip_forward: true,
             route_table: default_route_table(),
             extra_prefixes: Vec::new(),
+            bypass: None,
         }
     }
 }
@@ -231,13 +233,19 @@ impl RoutingSetup {
     }
 }
 
-async fn get_interface_ip(interface: &str) -> Result<String> {
+pub(crate) async fn get_interface_ip(interface: &str) -> Result<String> {
     let output = crate::util::command_output(
         Command::new("ip").args(["-4", "-o", "addr", "show", interface]),
         None,
     )
     .await
     .with_context(|| format!("ip addr show {interface}"))?;
+
+    anyhow::ensure!(
+        output.status.success(),
+        "ip addr show {interface}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     // Формат: "5: br-xxx    inet 10.42.42.42/24 brd ... scope global ..."
@@ -252,7 +260,7 @@ async fn get_interface_ip(interface: &str) -> Result<String> {
     anyhow::bail!("не удалось получить IP интерфейса {interface}")
 }
 
-async fn run_ip(args: &[&str]) -> Result<()> {
+pub(crate) async fn run_ip(args: &[&str]) -> Result<()> {
     let output = crate::util::command_output(Command::new("ip").args(args), None)
         .await
         .with_context(|| format!("ip {}", args.join(" ")))?;
@@ -328,12 +336,13 @@ fn parse_direct_route(output: &str, excluded: &[&str]) -> Option<ExitRoute> {
         .map(|(_, route)| route)
 }
 
-async fn cleanup_ip(args: &[&str]) -> Result<()> {
+pub(crate) async fn cleanup_ip(args: &[&str]) -> Result<()> {
     let output = crate::util::command_output(Command::new("ip").args(args), None).await?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     anyhow::ensure!(
         output.status.success()
             || stderr.contains("No such file or directory")
+            || stderr.contains("No such process")
             || stderr.contains("FIB table does not exist"),
         "ip {}: {}",
         args.join(" "),

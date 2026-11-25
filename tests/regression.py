@@ -39,7 +39,14 @@ if name == "ip":
         print("5: wg0 inet 10.8.0.1/24 scope global wg0")
     elif args == ["-4", "route", "show", "table", "main", "default"]:
         if not (root / "no-default").exists():
-            print("default via 192.0.2.1 dev eth0 metric 100")
+            default = root / "default-route"
+            print(default.read_text() if default.exists() else "default via 192.0.2.1 dev eth0 metric 100")
+    elif args == ["-4", "rule", "show"]:
+        if (root / "foreign-rules").exists():
+            print((root / "foreign-rules").read_text())
+    elif args[:4] == ["-4", "route", "show", "table"]:
+        if (root / "foreign-table").exists():
+            print("default dev foreign0")
     elif args[:2] == ["rule", "show"]:
         pass
 elif name in ("wg-quick", "awg-quick"):
@@ -70,8 +77,44 @@ elif name == "curl":
         print("403" if (root / "https-forbidden").exists() else "200")
     sys.exit(28 if (root / "curl-fail").exists() else 0)
 elif name == "nft":
+    table = root / ("nft-" + args[-1])
+    if args[:3] == ["list", "table", "ip"]:
+        if not table.exists():
+            print("No such file or directory", file=sys.stderr)
+            sys.exit(1)
+        print(table.read_text())
+    elif args[:3] == ["delete", "table", "ip"]:
+        table.unlink(missing_ok=True)
     if "-f" in args:
-        sys.stdin.read()
+        script = sys.stdin.read()
+        with (root / "nft-scripts").open("a") as log:
+            log.write(json.dumps(script) + "\n")
+        failure = root / "fail-nft-script"
+        if failure.exists() and failure.read_text() in script:
+            print("injected nft script failure", file=sys.stderr)
+            sys.exit(1)
+        if "create table ip vpn_orchestrator_bypass" in script:
+            (root / "nft-vpn_orchestrator_bypass").write_text(script)
+elif name == "dnsmasq":
+    if "--version" in args:
+        print("Dnsmasq version 2.90\nCompile time options: " + ("no-nftset" if (root / "no-nftset").exists() else "nftset"))
+    elif "--test" in args:
+        if (root / "dns-test-fail").exists():
+            print("invalid dns configuration", file=sys.stderr)
+            sys.exit(1)
+    else:
+        config = Path(next(arg.split("=", 1)[1] for arg in args if arg.startswith("--conf-file=")))
+        is_front = "listen-address=10.8.0.1\n" in config.read_text()
+        with (root / "dns-starts").open("a") as log:
+            log.write(json.dumps({"pid": os.getpid(), "config": str(config), "text": config.read_text()}) + "\n")
+        if is_front and (root / "dns-start-fail").exists():
+            print("dnsmasq: failed to create listening socket: Address already in use", file=sys.stderr, flush=True)
+            sys.exit(2)
+        if not (is_front and (root / "dns-slow-start").exists()):
+            print("dnsmasq: started, version 2.90 cachesize 150", file=sys.stderr, flush=True)
+        while not ((root / "dns-crash").exists() or (not is_front and (root / "classifier-crash").exists())):
+            time.sleep(0.05)
+        sys.exit(23)
 elif name == "xray":
     with (root / "xray-starts").open("a") as log:
         log.write(str(time.time()) + "\n")
@@ -115,7 +158,7 @@ class LifecycleTests(unittest.TestCase):
         self.env = dict(os.environ, VPN_TEST_ROOT=str(self.root), NO_COLOR="1")
         self.env.pop("RUST_LOG", None)
         self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
-        for tool in ("ip", "ping", "curl", "wg", "awg", "wg-quick", "awg-quick", "iptables", "nft", "xray"):
+        for tool in ("ip", "ping", "curl", "wg", "awg", "wg-quick", "awg-quick", "iptables", "nft", "xray", "dnsmasq"):
             path = self.root / tool
             path.write_text("#!" + sys.executable + "\n" + FAKE)
             path.chmod(0o755)
@@ -133,9 +176,12 @@ class LifecycleTests(unittest.TestCase):
         self.log.close()
         self.temp.cleanup()
 
-    def start(self, *, nat=False, extra="", server="", disabled=""):
+    def start(self, *, nat=False, extra="", server="", disabled="", nft=False):
         config = self.root / "config.toml"
-        config.write_text(CONFIG.format(nat=str(nat).lower(), extra=extra, server=server).replace("[routing]", disabled + "\n[routing]"))
+        text = CONFIG.format(nat=str(nat).lower(), extra=extra, server=server).replace("[routing]", disabled + "\n[routing]")
+        if nft:
+            text = text.replace("use_nftables = false", "use_nftables = true")
+        config.write_text(text)
         self.process = subprocess.Popen([str(BINARY), "-c", str(config)], env=self.env, stdout=self.log, stderr=self.log)
 
     def commands(self):
@@ -154,6 +200,150 @@ class LifecycleTests(unittest.TestCase):
 
     def selected(self, interface):
         return ["ip", "route", "replace", "default", "dev", interface, "table", "100"] in self.commands()
+
+    def start_bypass(self, entries="203.0.113.10\n198.51.100.0/24\nexample.com\n*.example.org\n", **kwargs):
+        (self.root / "direct.txt").write_text(entries)
+        self.start(nft=True, extra='[routing.bypass]\nfile="direct.txt"\n', **kwargs)
+
+    def dns_starts(self, include_classifier=False):
+        path = self.root / "dns-starts"
+        starts = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return starts if include_classifier else [s for s in starts if "listen-address=10.8.0.1\n" in s["text"]]
+
+    def nft_scripts(self):
+        path = self.root / "nft-scripts"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_bypass_survives_failover_and_cleans_up(self):
+        self.start_bypass(nat=True)
+        self.wait_for(lambda: self.selected("wg1"))
+        dns = self.dns_starts()[0]
+        self.assertIn("listen-address=10.8.0.1", dns["text"])
+        self.assertIn("server=/example.com/127.0.0.2", dns["text"])
+        self.assertIn("server=/*.example.org/127.0.0.2", dns["text"])
+        classifier = self.dns_starts(include_classifier=True)[0]
+        self.assertIn("nftset=/#/4#ip#vpn_orchestrator_bypass#dns4", classifier["text"])
+        rule = ["ip", "rule", "add", "priority", "97", "iif", "wg0", "from", "10.8.0.0/24", "fwmark", "0x01000000/0x01000000", "table", "103"]
+        self.assertIn(rule, self.commands())
+        self.assertIn(["ip", "route", "replace", "default", "via", "192.0.2.1", "onlink", "dev", "eth0", "metric", "1", "table", "103"], self.commands())
+        (self.root / "wg1-down").touch()
+        self.wait_for(lambda: self.selected("wg2"))
+        scripts = self.nft_scripts()
+        self.assertEqual(sum("create table ip vpn_orchestrator_bypass" in s for s in scripts), 1)
+        self.assertEqual(len(self.dns_starts()), 1)
+        self.assertTrue((self.root / "nft-vpn_orchestrator_bypass").exists())
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assertFalse(Path(dns["config"]).parent.exists())
+        self.assertFalse((self.root / "nft-vpn_orchestrator_bypass").exists())
+        self.assertIn(["ip", "route", "flush", "table", "103"], self.commands())
+        for child in self.dns_starts(include_classifier=True):
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child["pid"], 0)
+
+    def test_bypass_missing_direct_exit_recovers_without_losing_dns(self):
+        (self.root / "no-default").touch()
+        self.start_bypass()
+        self.wait_for(lambda: self.selected("wg1"))
+        self.assertIn(["ip", "route", "add", "unreachable", "default", "metric", "42760", "table", "103"], self.commands())
+        self.assertFalse(any("add element ip vpn_orchestrator_bypass wan" in s for s in self.nft_scripts()))
+        (self.root / "no-default").unlink()
+        self.wait_for(lambda: any('wan { "eth0" }' in s for s in self.nft_scripts()))
+        before = len(self.nft_scripts())
+        (self.root / "no-default").touch()
+        self.wait_for(lambda: any("flush set ip vpn_orchestrator_bypass wan" in s for s in self.nft_scripts()[before:]))
+        self.assertEqual(len(self.dns_starts()), 1)
+        self.assertIsNone(self.process.poll())
+        self.assertFalse(any("masquerade" in s for s in self.nft_scripts()))
+
+    def test_bypass_route_update_failure_blocks_then_recovers(self):
+        (self.root / "fail-nft-script").write_text('wan { "eth0" }')
+        self.start_bypass()
+        self.wait_for(lambda: self.selected("wg1"))
+        scripts = self.nft_scripts()
+        failed = next(i for i, s in enumerate(scripts) if 'wan { "eth0" }' in s)
+        self.assertIn("flush set ip vpn_orchestrator_bypass wan", scripts[failed + 1])
+        self.assertIn(["ip", "route", "del", "default", "metric", "1", "table", "103"], self.commands())
+        (self.root / "fail-nft-script").unlink()
+        self.wait_for(lambda: 'event="bypass_direct_ready"' in (self.root / "output").read_text())
+
+    def test_bypass_dns_crash_restarts_without_resetting_sets(self):
+        self.start_bypass()
+        self.wait_for(lambda: self.selected("wg1"))
+        (self.root / "classifier-crash").touch()
+        self.wait_for(lambda: 'event="bypass_dns_failed"' in (self.root / "output").read_text())
+        (self.root / "classifier-crash").unlink()
+        (self.root / "wg1-down").touch()
+        self.wait_for(lambda: self.selected("wg2"), timeout=3)
+        self.wait_for(lambda: 'event="bypass_dns_restarted"' in (self.root / "output").read_text())
+        self.assertEqual(len(self.dns_starts()), 2)
+        self.assertEqual(sum("create table ip vpn_orchestrator_bypass" in s for s in self.nft_scripts()), 1)
+
+    def test_bypass_dns_startup_failure_rolls_back(self):
+        (self.root / "dns-start-fail").touch()
+        self.start_bypass()
+        self.assertNotEqual(self.process.wait(timeout=5), 0)
+        self.assertIn("Address already in use", (self.root / "output").read_text())
+        self.assertFalse((self.root / "nft-vpn_orchestrator_bypass").exists())
+        self.assertIn(["ip", "route", "flush", "table", "103"], self.commands())
+        self.assertIn(["ip", "route", "flush", "table", "100"], self.commands())
+        self.assertFalse(Path(self.dns_starts()[0]["config"]).exists())
+        for child in self.dns_starts(include_classifier=True):
+            self.assertFalse(Path(child["config"]).exists())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child["pid"], 0)
+
+    def test_bypass_invalid_list_does_not_change_network(self):
+        self.start_bypass(entries="example.com\nhttps://bad.example\n")
+        self.assertNotEqual(self.process.wait(timeout=5), 0)
+        self.assertIn("строка 2", (self.root / "output").read_text())
+        self.assertEqual(self.commands(), [])
+
+    def test_bypass_conflicting_resources_are_preserved(self):
+        (self.root / "foreign-rules").write_text("97: from all lookup 123")
+        self.start_bypass()
+        self.assertNotEqual(self.process.wait(timeout=5), 0)
+        self.assertIn("priority 97 уже занят", (self.root / "output").read_text())
+        self.assertFalse(any(c[:3] in (["ip", "rule", "add"], ["ip", "rule", "del"]) for c in self.commands()))
+
+    def test_bypass_requires_dnsmasq_nftset_before_policy_changes(self):
+        (self.root / "no-nftset").touch()
+        self.start_bypass()
+        self.assertNotEqual(self.process.wait(timeout=5), 0)
+        self.assertIn("с поддержкой nftset", (self.root / "output").read_text())
+        self.assertEqual(self.nft_scripts(), [])
+        self.assertFalse(any(c[:3] == ["ip", "rule", "add"] for c in self.commands()))
+
+    def test_bypass_restart_of_service_and_shutdown_during_dns_recovery(self):
+        self.start_bypass()
+        self.wait_for(lambda: self.selected("wg1"))
+        first = self.dns_starts()[0]
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        # Повторный запуск после штатной остановки не встречает своих старых ресурсов.
+        self.start_bypass()
+        self.wait_for(lambda: len(self.dns_starts()) == 2)
+        self.wait_for(lambda: (self.root / "output").read_text().count('event="bypass_started"') == 2)
+        (self.root / "dns-slow-start").touch()
+        (self.root / "dns-crash").touch()
+        self.wait_for(lambda: 'event="bypass_dns_failed"' in (self.root / "output").read_text())
+        (self.root / "dns-crash").unlink()
+        self.wait_for(lambda: len(self.dns_starts()) == 3)
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        for dns in self.dns_starts(include_classifier=True):
+            self.assertFalse(Path(dns["config"]).exists())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(dns["pid"], 0)
+        self.assertFalse(Path(first["config"]).parent.exists())
+
+    def test_bypass_preserves_existing_nft_table(self):
+        foreign = self.root / "nft-vpn_orchestrator_bypass"
+        foreign.write_text("foreign table")
+        self.start_bypass()
+        self.assertNotEqual(self.process.wait(timeout=5), 0)
+        self.assertEqual(foreign.read_text(), "foreign table")
+        self.assertFalse(any(c[:3] == ["nft", "delete", "table"] for c in self.commands()))
 
     def start_failing_xray(self):
         (self.root / "xray-fail").touch()

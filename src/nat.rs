@@ -244,7 +244,7 @@ async fn nft_delete_table() -> Result<()> {
     Ok(())
 }
 
-async fn run_nft(script: &str) -> Result<()> {
+pub(crate) async fn run_nft(script: &str) -> Result<()> {
     let output = crate::util::command_output(
         Command::new("nft").args(["-f", "-"]),
         Some(script.as_bytes()),

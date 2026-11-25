@@ -72,6 +72,14 @@ route_table = 100
 # Дополнительные маршруты внутри клиентской таблицы (источники: server.subnet)
 extra_prefixes = []
 
+# Необязательные исключения из upstream VPN (только nftables).
+# Скопируйте direct.example.txt, замените записи своими и включите секцию.
+# Клиентам нужен DNS = <IPv4 серверного WG/AWG-интерфейса>.
+# Для доменов также резервируется 127.0.0.2:53 (внутренний DNS-классификатор).
+# [routing.bypass]
+# file = "/etc/vpn-orchestrator/direct.txt"
+# dns_upstreams = ["1.1.1.1", "8.8.8.8"]
+
 [nat]
 masquerade = true
 use_nftables = true

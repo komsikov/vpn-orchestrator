@@ -8,6 +8,7 @@ src/
 ├── config.rs          — TOML и валидация
 ├── server.rs          — серверный WG/AWG-интерфейс
 ├── routing.rs         — policy routing
+├── bypass.rs          — файл исключений, nft sets, direct-маршрут и dnsmasq
 ├── nat.rs             — nftables/iptables
 ├── util.rs            — сетевые утилиты
 ├── monitor.rs         — пробы, selector и Prometheus
@@ -35,6 +36,24 @@ python3 tests/regression.py
 ```
 
 Сценарные тесты подменяют сетевые утилиты и Xray во временной директории и не меняют сеть хоста. Для проверяемого процесса они задают `NO_COLOR=1`, чтобы ANSI-коды не мешали проверять поля логов. Они покрывают failover, запуск без доступного VPN, отключённый NAT, переключение по скорости, откат ошибок маршрутизации и исключение отключённого upstream. Fake Xray с exit 23 проверяет общий backoff при одновременных источниках recovery, доступность stderr, независимость active health-check и сброс после подтверждённого восстановления. Модульные тесты без ожидания реального времени проверяют рост до потолка, границы jitter и насыщение счётчика отказов.
+
+### Реальная маршрутизация исключений
+
+`tests/bypass_linux.py <linux-binary>` проверяет IP/CIDR, DNS по UDP/TCP, маски и CNAME с несколькими A-записями, NAT, failover, смену/потерю/восстановление WAN и очистку. Нужен одноразовый Linux-контейнер с `iproute2`, `nftables`, dnsmasq с `nftset`, `ping`, Python 3 и capabilities NET_ADMIN/SYS_ADMIN для сетевых namespace. Явно задайте `VPN_BYPASS_TEST_ISOLATED=1`: скрипт меняет default route контейнера. Проект можно монтировать только для чтения; бинарник собирайте в отдельном временном каталоге. На хосте этот тест не запускайте.
+
+```bash
+docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN \
+  --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
+  --sysctl net.ipv4.ip_forward=1 \
+  --sysctl net.ipv4.conf.all.rp_filter=0 \
+  --sysctl net.ipv4.conf.default.rp_filter=0 \
+  -v "$PWD:/src:ro" -e VPN_BYPASS_TEST_ISOLATED=1 rust:1-alpine sh -c '
+    apk add --no-cache musl-dev iproute2 nftables dnsmasq-dnssec-nftset iputils-ping python3 &&
+    cargo build --manifest-path /src/Cargo.toml --target-dir /tmp/vpn-target --locked &&
+    python3 /src/tests/bypass_linux.py /tmp/vpn-target/debug/vpn-orchestrator'
+```
+
+Сценарные проверки исключений в `tests/regression.py` обходятся без привилегий: подменяют dnsmasq и nftables, проверяют запуск, откат, восстановление DNS, сохранение наборов при failover, конфликты ресурсов и остановку во время восстановления. Они входят в обычный набор CI.
 
 ## GitHub Actions
 

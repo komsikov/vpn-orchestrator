@@ -110,8 +110,11 @@ impl Config {
     pub fn load(path: &PathBuf) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("не удалось прочитать конфиг {}", path.display()))?;
-        let config: Config = toml::from_str(&raw).context("ошибка разбора TOML-конфига")?;
+        let mut config: Config = toml::from_str(&raw).context("ошибка разбора TOML-конфига")?;
         config.validate()?;
+        if let Some(bypass) = &mut config.routing.bypass {
+            bypass.load(path.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
+        }
         Ok(config)
     }
 
@@ -137,9 +140,17 @@ impl Config {
             .routing
             .route_table
             .checked_add(u32::try_from(enabled_count)?)
+            .and_then(|table| table.checked_add(u32::from(self.routing.bypass.is_some())))
             .context("слишком много таблиц маршрутизации")?;
         for table in self.routing.route_table..=last_table {
             crate::routing::validate_route_table(table)?;
+        }
+        if let Some(bypass) = &self.routing.bypass {
+            anyhow::ensure!(
+                self.nat.use_nftables,
+                "routing.bypass: требуется nat.use_nftables = true"
+            );
+            bypass.validate()?;
         }
         let mut seen = std::collections::HashSet::new();
         let mut names = std::collections::HashSet::new();
@@ -387,6 +398,37 @@ mod tests {
         );
         assert!(config.is_err());
         assert!(config.unwrap_err().to_string().contains("enable"));
+    }
+
+    #[test]
+    fn bypass_validates_backend_dns_and_additional_table() {
+        let mut config = minimal_config();
+        config.routing.bypass = Some(toml::from_str("file='direct.txt'").unwrap());
+        config.validate().unwrap();
+        config.routing.route_table = 251; // Клиенты 251, проба 252, direct 253 зарезервирована.
+        assert!(config.validate().is_err());
+        config.routing.route_table = u32::MAX - 1;
+        assert!(config.validate().is_err());
+        config.routing.route_table = 100;
+        config.nat.use_nftables = false;
+        assert!(config.validate().is_err());
+        config.nat.use_nftables = true;
+        config
+            .routing
+            .bypass
+            .as_mut()
+            .unwrap()
+            .dns_upstreams
+            .clear();
+        assert!(config.validate().is_err());
+        assert!(toml::from_str::<crate::bypass::BypassConfig>(
+            "file='direct.txt'\ndns_upstreams=['::1']"
+        )
+        .is_err());
+        assert!(toml::from_str::<crate::bypass::BypassConfig>(
+            "file='direct.txt'\ndns_upstream=['1.1.1.1']"
+        )
+        .is_err());
     }
 
     #[test]

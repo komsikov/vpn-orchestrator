@@ -11,7 +11,7 @@ libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 ipnetwork = { version = "0.21", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-appender = "0.2"

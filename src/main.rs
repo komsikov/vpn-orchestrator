@@ -18,6 +18,7 @@
 //! - [`util`] — хелперы (ping, проверка интерфейса, speed test)
 //! - [`monitor`] — мониторинг VPN: multi-target probes, EWMA, состояния
 
+mod bypass;
 mod config;
 mod monitor;
 mod nat;
