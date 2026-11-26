@@ -872,6 +872,7 @@ pub(crate) struct Monitor {
     scoring_config: ScoringConfig,
     metrics: Vec<VpnMetrics>,
     selector: Selector,
+    backups_unreachable: bool,
 }
 
 impl Monitor {
@@ -890,6 +891,7 @@ impl Monitor {
             scoring_config: config.monitoring.scoring.clone(),
             metrics,
             selector: Selector::new(config.monitoring.selector.clone()),
+            backups_unreachable: false,
         }
     }
 
@@ -1057,6 +1059,7 @@ impl Monitor {
                 }
             }
         }
+        self.report_backup_reachability(active_idx);
 
         let scores: Vec<(usize, &str, f64, VpnState)> = self
             .metrics
@@ -1077,6 +1080,31 @@ impl Monitor {
         debug!(scores = %summary, "score upstream-ов за цикл мониторинга");
         tracing::info_span!("selector", source = "health_score")
             .in_scope(|| self.selector.evaluate(&scores))
+    }
+
+    fn report_backup_reachability(&mut self, active_idx: Option<usize>) {
+        let Some(active) = active_idx.filter(|_| self.metrics.len() > 1) else {
+            return;
+        };
+        let mut backups = self
+            .metrics
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != active);
+        if self.backups_unreachable {
+            if backups.any(|(_, vpn)| vpn.reachable == Some(true)) {
+                self.backups_unreachable = false;
+                info!(event = "vpn_backup_reachable", active = %self.metrics[active].name,
+                      "хотя бы один резервный upstream снова отвечает на ICMP");
+            }
+        } else if self.metrics[active].reachable == Some(true)
+            && backups.all(|(_, vpn)| vpn.consecutive_failures >= 2)
+        {
+            self.backups_unreachable = true;
+            warn!(event = "vpn_backups_unreachable", active = %self.metrics[active].name,
+                  backups = self.metrics.len() - 1,
+                  "ни один резервный upstream не отвечает на ICMP два цикла подряд");
+        }
     }
 
     pub(crate) fn start_https_probes(&self) -> JoinHandle<Vec<HttpsProbeOutcome>> {
@@ -1358,6 +1386,25 @@ mod tests {
             metrics.compute_final_score(&ScoringConfig::default()),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn backup_warning_requires_two_failed_cycles_and_rearms_on_reachability() {
+        let config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        let mut monitor = Monitor::new(&config);
+        monitor.metrics[0].reachable = Some(true);
+        monitor.report_backup_reachability(Some(0));
+        assert!(!monitor.backups_unreachable);
+
+        for (failed_targets, expected_warning) in [(2, false), (2, true), (2, true), (1, false)] {
+            monitor.metrics[1].update_state(2, failed_targets, &monitor.scoring_config);
+            monitor.report_backup_reachability(Some(0));
+            assert_eq!(monitor.backups_unreachable, expected_warning);
+        }
+
+        monitor.metrics.truncate(1);
+        monitor.report_backup_reachability(Some(0));
+        assert!(!monitor.backups_unreachable);
     }
 
     #[test]

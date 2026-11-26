@@ -118,9 +118,14 @@ elif name == "dnsmasq":
 elif name == "xray":
     with (root / "xray-starts").open("a") as log:
         log.write(str(time.time()) + "\n")
+    for stream in (sys.stdout, sys.stderr):
+        output = root / ("xray-" + ("stdout" if stream is sys.stdout else "stderr"))
+        if output.exists():
+            stream.buffer.write(output.read_bytes())
+            stream.flush()
+    (root / "xray-pid").write_text(str(os.getpid()))
     while not (root / "xray-fail").exists():
         time.sleep(0.05)
-    print("fake xray rejected configuration: exit 23", file=sys.stderr, flush=True)
     sys.exit(23)
 '''
 
@@ -345,16 +350,23 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(foreign.read_text(), "foreign table")
         self.assertFalse(any(c[:3] == ["nft", "delete", "table"] for c in self.commands()))
 
-    def start_failing_xray(self):
-        (self.root / "xray-fail").touch()
+    def start_xray(self, *, failing=True, file_log=False):
+        if failing:
+            (self.root / "xray-fail").touch()
         (self.root / "xray.json").write_text('{}')
+        extra = '[monitoring]\nenabled=true\nhealth_interval=1\nhealth_probe_count=1\nhttps_enabled=false\n[speed_test]\nenabled=true\ninterval=1'
+        self.xray_log = self.root / ("xray-events" if file_log else "output")
+        if file_log:
+            extra += f'\n[logging]\nfile="{self.xray_log}"'
         self.start(
-            extra='[monitoring]\nenabled=true\nhealth_interval=1\nhealth_probe_count=1\nhttps_enabled=false\n[speed_test]\nenabled=true\ninterval=1',
+            extra=extra,
             disabled=f'[[upstream]]\nname="xray-backup"\ntype="xray"\ninterface="tun3"\nconfig_path="{self.root}/xray.json"\nhealth_check_interval=1\nhealth_check_timeout=1',
         )
 
     def xray_failures(self):
-        return [line for line in (self.root / "output").read_text().splitlines()
+        if not self.xray_log.exists():
+            return []
+        return [line for line in self.xray_log.read_text().splitlines()
                 if 'event="upstream_recovery_failed" upstream="xray-backup"' in line]
 
     def xray_starts(self):
@@ -362,7 +374,12 @@ class LifecycleTests(unittest.TestCase):
         return [float(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_xray_exit_23_obeys_shared_backoff_without_blocking_active_check(self):
-        self.start_failing_xray()
+        (self.root / "xray-stdout").write_bytes(
+            b"Failed to start: main: failed to create server > test-uuid-123 > "
+            b"open /proc/sys/net/ipv4/conf/all/rp_filter: read-only file system\n"
+        )
+        (self.root / "xray-stderr").write_bytes(b"\xff\x1btest-private-key\n" + b"x" * (256 * 1024))
+        self.start_xray(file_log=True)
         self.wait_for(lambda: len(self.xray_failures()) >= 2, timeout=20)
         failures = self.xray_failures()
         first_retry_ms = int(re.search(r'retry_ms=(\d+)', failures[0])[1])
@@ -375,7 +392,14 @@ class LifecycleTests(unittest.TestCase):
         self.assertGreaterEqual(starts[1] - starts[0], 2 + first_retry_ms / 1000 - 0.1)
         self.assertIn('failures=2', failures[1])
         self.assertIn('xray завершился преждевременно: exit status: 23', failures[1])
-        self.assertIn('fake xray rejected configuration: exit 23', (self.root / "output").read_text())
+        logs = self.xray_log.read_text()
+        self.assertEqual(logs.count(
+            'event="xray_process_exited" upstream="xray-backup" status=exit status: 23 '
+            'reason="rp_filter_read_only" output_truncated=false'
+        ), 2)
+        for secret in ('test-uuid-123', 'test-private-key'):
+            self.assertNotIn(secret, logs)
+            self.assertNotIn(secret.encode(), (self.root / "output").read_bytes())
         (self.root / "wg1-down").touch()
         self.wait_for(lambda: self.selected("wg2"), timeout=3)
         self.assertEqual(len(self.xray_starts()), 2)
@@ -389,8 +413,9 @@ class LifecycleTests(unittest.TestCase):
             self.assertRegex(failure, r'next_retry_unix_ms=\d+')
 
     def test_xray_backoff_resets_only_after_confirmed_recovery(self):
-        self.start_failing_xray()
+        self.start_xray()
         self.wait_for(lambda: len(self.xray_failures()) == 1)
+        self.assertIn('reason="no_output" output_truncated=false', self.xray_log.read_text())
         (self.root / "tun3-down").touch()
         (self.root / "xray-fail").unlink()
         # Процесс запустился, но ping ещё не проходит: backoff продолжает расти.
@@ -406,6 +431,44 @@ class LifecycleTests(unittest.TestCase):
         failure = self.xray_failures()[2]
         self.assertIn('failures=1', failure)
         self.assertTrue(5_000 <= int(re.search(r'retry_ms=(\d+)', failure)[1]) <= 10_000)
+
+    def test_running_xray_drains_output_and_stops_with_service(self):
+        (self.root / "xray-stderr").write_bytes(b"x" * (256 * 1024))
+        self.start_xray(failing=False)
+        self.wait_for(lambda: self.selected("wg1"))
+        pid = int((self.root / "xray-pid").read_text())
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_shutdown_during_xray_recovery_reaps_child(self):
+        self.start_xray()
+        self.wait_for(lambda: len(self.xray_failures()) == 1)
+        pid_file = self.root / "xray-pid"
+        first_pid = pid_file.read_text()
+        (self.root / "xray-fail").unlink()
+        self.wait_for(lambda: (pid := pid_file.read_text()).isdigit() and pid != first_pid)
+        pid = int(pid_file.read_text())
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assertNotIn('xray запущен upstream=xray-backup interface=tun3', self.xray_log.read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_backup_warning_is_logged_once_until_a_backup_responds(self):
+        down = self.root / "wg2-down"
+        down.touch()
+        self.start(extra='[monitoring]\nenabled=true\nhealth_interval=1\nhealth_probe_count=1\nhttps_enabled=false\n[logging]\nlevel="debug"')
+        log = self.root / "output"
+        warning = 'event="vpn_backups_unreachable" active=primary backups=1'
+        self.wait_for(lambda: warning in log.read_text())
+        self.wait_for(lambda: log.read_text().count('event="upstream_score" vpn=backup') >= 4)
+        self.assertEqual(log.read_text().count(warning), 1)
+        down.unlink()
+        self.wait_for(lambda: 'event="vpn_backup_reachable"' in log.read_text())
+        down.touch()
+        self.wait_for(lambda: log.read_text().count(warning) == 2)
 
     def test_failover_keeps_nat_disabled(self):
         self.start()
