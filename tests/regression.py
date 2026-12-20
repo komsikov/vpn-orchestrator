@@ -63,6 +63,9 @@ elif name == "ping":
                 (root / "hanging-ping").write_text(str(os.getpid()))
                 time.sleep(60)
             down = True
+        if down:
+            with (root / (interface + "-failed-pings")).open("a") as log:
+                log.write(str(time.monotonic()) + "\n")
     if not down:
         print("64 bytes from 1.1.1.1: time=10.0 ms")
     print("1 packets transmitted, 0 received, 100% packet loss" if down else "1 packets transmitted, 1 received, 0% packet loss")
@@ -70,6 +73,7 @@ elif name == "ping":
 elif name == "curl":
     if any("%{speed_download}" in arg for arg in args):
         if (root / "slow-speed-test").exists():
+            (root / "slow-speed-pid").write_text(str(os.getpid()))
             time.sleep(4)
         interface = args[args.index("--interface") + 1]
         print("302" if (root / "download-redirect").exists() else "200")
@@ -246,6 +250,21 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn("interface=wg1 selected=true state=HEALTHY", log.read_text())
         self.assertIn("interface=wg2 selected=false state=UNHEALTHY", log.read_text())
 
+    def test_old_icmp_batch_cannot_reverse_verified_failover(self):
+        (self.root / "wg2-down").touch()
+        self.start(extra='[monitoring]\nenabled=true\nhealth_targets=["1.1.1.1"]\nhealth_interval=3\nhealth_probe_count=1\nhttps_enabled=false\n[monitoring.selector]\nenabled=true\n[logging]\nlevel="debug"')
+        log = self.root / "output"
+        # Резерв уже измерен как недоступный. К следующей независимой проверке
+        # он восстановился, а основной не отвечает на проверку и preflight.
+        self.wait_for(lambda: any(c[:3] == ["ping", "-I", "wg1"] and "-i" in c for c in self.commands()))
+        (self.root / "wg2-down").unlink()
+        (self.root / "wg1-failures").write_text("2")
+        self.wait_for(lambda: 'event="vpn_failover_completed"' in log.read_text())
+        self.wait_for(lambda: 'event="vpn_switch_verified"' in log.read_text()
+                      or "interface=wg2 selected=true state=HEALTHY" in log.read_text())
+        self.assertNotIn("vpn_switch_requested", log.read_text())
+        self.assertEqual(self.commands().count(["ip", "route", "replace", "default", "dev", "wg1", "table", "100"]), 1)
+
     def test_failover_keeps_nat_disabled(self):
         self.start()
         self.wait_for(lambda: self.selected("wg1"))
@@ -374,6 +393,17 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn("vpn_switch_verified", output)
         self.assertNotIn("direct_fallback_enabled", output)
 
+    def test_failed_selector_rollback_respects_active_check_interval(self):
+        (self.root / "wg2-after-nat").write_text("fail")
+        self.start(nat=True, threshold=2, extra='[speed_test]\nenabled=true\ninterval=60\ntimeout=1\nmin_mbps=5.0\n[monitoring.selector]\nminimum_hold_secs=0\ncooldown_secs=0\nconsecutive_wins=1')
+        self.wait_for(lambda: self.selected("wg2"))
+        (self.root / "wg1-down").touch()
+        log = self.root / "output"
+        self.wait_for(lambda: 'event="vpn_failover_started"' in log.read_text())
+        self.assertIn('event="vpn_verification_failed"', log.read_text())
+        times = [float(t) for t in (self.root / "wg1-failed-pings").read_text().splitlines()]
+        self.assertGreaterEqual(times[1] - times[0], 1.0)
+
     def test_monitoring_without_selector_preserves_failover(self):
         self.start(extra='[monitoring]\nenabled=true\nhealth_interval=1\nhealth_probe_count=1\nhttps_enabled=false\n[logging]\nlevel="debug"')
         self.wait_for(lambda: self.selected("wg1"))
@@ -415,23 +445,37 @@ class LifecycleTests(unittest.TestCase):
 
     def test_health_check_is_not_blocked_by_speed_test(self):
         (self.root / "slow-speed-test").touch()
-        self.start(extra='[speed_test]\nenabled=true\ninterval=1\ntimeout=10')
-        self.wait_for(lambda: self.selected("wg1"))
+        self.start(extra='[speed_test]\nenabled=true\ninterval=60\ntimeout=10')
+        marker = self.root / "slow-speed-pid"
+        self.wait_for(lambda: marker.exists() and marker.read_text().isdigit())
+        pid = int(marker.read_text())
         (self.root / "wg1-down").touch()
         self.wait_for(lambda: self.selected("wg2"), timeout=3)
+        self.wait_for(lambda: 'event="vpn_failover_completed"' in (self.root / "output").read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_hung_download_is_bounded_even_if_curl_ignores_timeout(self):
+        (self.root / "slow-speed-test").touch()
+        self.start(extra='[speed_test]\nenabled=true\ninterval=60\ntimeout=1')
+        log = self.root / "output"
+        self.wait_for(lambda: log.read_text().count("speed test failed") == 2, timeout=10)
+        self.assertIn("сетевая команда превысила таймаут", log.read_text())
+        self.assertFalse(self.selected("wg2"))
 
     def test_health_check_is_not_blocked_by_https_probes(self):
         (self.root / "slow-https-probe").touch()
         self.start(extra='[monitoring]\nenabled=true\nhealth_interval=1\nhealth_probe_count=1\nhttps_enabled=true\nhttps_targets=["https://one.invalid/", "https://two.invalid/"]\nhttps_interval=1\nhttps_timeout=10')
-        self.wait_for(lambda: self.selected("wg1"))
+        self.wait_for(lambda: any(c[0] == "curl" and "--head" in c for c in self.commands()))
         (self.root / "wg1-down").touch()
         self.wait_for(lambda: self.selected("wg2"), timeout=3)
 
     def test_https_probe_accepts_reachable_403(self):
         (self.root / "https-forbidden").touch()
-        self.start(extra='[monitoring]\nenabled=true\nhealth_interval=1\nhealth_probe_count=1\nhttps_enabled=true\nhttps_targets=["https://chatgpt.com/"]\nhttps_interval=1')
-        self.wait_for(lambda: any(c[0] == "curl" and "%{http_code}" in c for c in self.commands()))
-        self.wait_for(lambda: "https_probe_failed" not in (self.root / "output").read_text(), timeout=2)
+        self.start(extra='[monitoring]\nenabled=true\nhealth_interval=1\nhealth_probe_count=1\nhttps_enabled=true\nhttps_targets=["https://chatgpt.com/"]\nhttps_interval=1\n[logging]\nlevel="debug"')
+        log = self.root / "output"
+        self.wait_for(lambda: "https_success_ratio=Some(1.0)" in log.read_text())
+        self.assertNotIn("https_probe_failed", log.read_text())
         https_curl = next(c for c in self.commands() if c[0] == "curl" and "%{http_code}" in c)
         self.assertNotIn("--fail", https_curl)
         self.assertIn("--head", https_curl)
@@ -531,9 +575,15 @@ class LifecycleTests(unittest.TestCase):
         for name in ("wg1", "wg2"):
             (self.root / (name + "-down")).touch()
         (self.root / "no-default").touch()
+        (self.root / "fail-command").write_text("ip route flush table 100")
         self.start(nat=True)
         self.wait_for(lambda: "direct_fallback_failed" in (self.root / "output").read_text())
-        self.assertNotIn("direct_fallback_enabled", (self.root / "output").read_text())
+        output = (self.root / "output").read_text()
+        self.assertNotIn("direct_fallback_enabled", output)
+        self.assertIn("нет обычного IPv4 default route", output)
+        self.assertIn("injected command failure", output)
+        self.assertIn("routes_cleared=false", output)
+        (self.root / "fail-command").unlink()
         (self.root / "no-default").unlink()
         self.wait_for(lambda: "direct_fallback_enabled" in (self.root / "output").read_text())
 

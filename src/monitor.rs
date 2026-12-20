@@ -598,9 +598,8 @@ pub(crate) async fn quality_probe(
     timeout_secs: u64,
 ) -> Result<QualityResult> {
     let timeout_str = timeout_secs.to_string();
-    let output = Command::new("curl")
-        .kill_on_drop(true)
-        .args([
+    let output = command_output_with_timeout(
+        Command::new("curl").args([
             "--disable",
             "--ipv4",
             "--noproxy",
@@ -616,10 +615,12 @@ pub(crate) async fn quality_probe(
             "--max-time",
             &timeout_str,
             url,
-        ])
-        .output()
-        .await
-        .with_context(|| format!("quality probe via {interface}"))?;
+        ]),
+        None,
+        Duration::from_secs(timeout_secs.saturating_add(1)),
+    )
+    .await
+    .with_context(|| format!("quality probe via {interface}"))?;
     let summary = String::from_utf8_lossy(&output.stdout);
     let fields: Vec<_> = summary.lines().collect();
     let field = |index| fields.get(index).copied().unwrap_or("");

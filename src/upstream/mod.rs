@@ -95,6 +95,7 @@ pub struct UpstreamManager {
     recovery_backoff: Vec<RecoveryBackoff>,
     ready: Vec<bool>,
     active_index: Option<usize>,
+    last_health: Option<Instant>,
     failure_count: u32,
     routing: Option<Arc<RoutingSetup>>,
     nat: Option<NatSetup>,
@@ -174,6 +175,7 @@ impl UpstreamManager {
             recovery_backoff: vec![RecoveryBackoff::default(); upstreams.len()],
             upstreams,
             active_index: None,
+            last_health: None,
             failure_count: 0,
             routing: Some(Arc::new(routing)),
             nat: None,
@@ -352,6 +354,9 @@ impl UpstreamManager {
     }
 
     async fn configure_exit(&mut self, route: ExitRoute, verify: Option<usize>) -> Result<()> {
+        // Результаты, полученные до изменения маршрута, могут немедленно
+        // переключить выход обратно, даже если его только что проверили.
+        self.stop_selection_probes().await;
         // До подтверждения сохраняем прежний выход для отката, в том числе
         // прямой маршрут при восстановлении VPN после полного отказа.
         let mut result = self.apply_exit(&route).await;
@@ -408,6 +413,9 @@ impl UpstreamManager {
         )
         .await?;
         self.active_index = Some(index);
+        if verify.is_some() {
+            self.last_health = Some(Instant::now());
+        }
         self.speed_selector.set_active(index);
         self.direct_fallback = false;
         self.failure_count = 0;
@@ -440,28 +448,40 @@ impl UpstreamManager {
             error!(event = "vpn_unavailable", "Нет доступного VPN: все включённые upstream недоступны или не удалось настроить их маршруты");
         }
         self.ensure_direct_fallback().await;
+        self.last_health = Some(Instant::now());
     }
 
     async fn ensure_direct_fallback(&mut self) {
+        let routing = self.routing.clone();
         let result: Result<()> = async {
-            let route = self.routing.as_ref().unwrap().direct_route(&self.server_interface).await?;
+            let routing = routing.as_ref().context("маршрутизация недоступна")?;
+            let route = routing.direct_route(&self.server_interface).await?;
             if !self.direct_fallback || self.exit_route.as_ref() != Some(&route) {
                 self.configure_exit(route.clone(), None).await?;
                 self.direct_fallback = true;
                 warn!(event = "direct_fallback_enabled", interface = %route.interface, gateway = ?route.gateway,
                       "VPN недоступен; включён прямой выход через основной интерфейс без VPN");
             } else {
-                self.routing.as_ref().unwrap().set_exit_route(&route).await?;
+                routing.set_exit_route(&route).await?;
             }
             Ok(())
         }.await;
-        if let Err(e) = result {
+        if let Err(mut error) = result {
             self.direct_fallback = false;
             self.exit_route = None;
-            if let Some(routing) = &self.routing {
-                let _ = routing.suspend().await;
-            }
-            error!(event = "direct_fallback_failed", error = %format!("{e:#}"), "VPN недоступен; прямой выход также не настроен, клиентам интернет недоступен");
+            let routes_cleared = match routing {
+                Some(routing) => match routing.suspend().await {
+                    Ok(()) => true,
+                    Err(cleanup) => {
+                        error = error
+                            .context(format!("очистка маршрутов также не удалась: {cleanup:#}"));
+                        false
+                    }
+                },
+                None => false,
+            };
+            error!(event = "direct_fallback_failed", routes_cleared, error = %format!("{error:#}"),
+                   "VPN недоступен, настроить прямой выход не удалось");
         }
         self.publish_metrics();
         if self
@@ -547,7 +567,6 @@ impl UpstreamManager {
     }
 
     pub async fn monitor_loop(&mut self) {
-        let mut last_health: Option<std::time::Instant> = None;
         let mut last_monitor: Option<std::time::Instant> = None;
         let mut last_https: Option<std::time::Instant> = None;
         let mut last_speed: Option<std::time::Instant> = None;
@@ -595,14 +614,7 @@ impl UpstreamManager {
                     Err(error) => error!(error = %error, "HTTPS-пробы task завершилась"),
                 }
             }
-            let health_interval = self
-                .active_index
-                .map(|i| self.upstreams[i].health_check_interval())
-                .unwrap_or(Duration::from_secs(10));
-            if last_health.is_none_or(|t| t.elapsed() >= health_interval) {
-                self.check_active(None).await;
-                last_health = Some(std::time::Instant::now());
-            }
+            self.check_active_if_due(None).await;
             let monitor_due = self.monitor.as_ref().is_some_and(|m| {
                 last_monitor
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(m.health_interval_secs()))
@@ -709,7 +721,7 @@ impl UpstreamManager {
                     warn!(upstream = upstream.name(), "speed test не вернул скорость");
                 }
                 Err(error) => {
-                    warn!(upstream = upstream.name(), error = %error, "speed test failed");
+                    warn!(upstream = upstream.name(), error = %format!("{error:#}"), "speed test failed");
                 }
             }
         }
@@ -807,8 +819,7 @@ impl UpstreamManager {
                     if let Some(m) = &mut self.monitor {
                         m.set_selector_active(from_idx);
                     }
-                    // При успешном откате сохраняем порог отказов прежнего выхода.
-                    self.check_active(Some(to_idx)).await;
+                    self.check_active_if_due(Some(to_idx)).await;
                 } else {
                     self.failover(from_idx, Some(to_idx)).await;
                 }
@@ -816,7 +827,19 @@ impl UpstreamManager {
         }
     }
 
-    async fn check_active(&mut self, rejected: Option<usize>) {
+    async fn check_active_if_due(&mut self, rejected: Option<usize>) {
+        // Откат и обычный цикл используют один интервал. Две проверки
+        // в одном проходе не должны засчитываться как два отказа.
+        let interval = self
+            .active_index
+            .map(|i| self.upstreams[i].health_check_interval())
+            .unwrap_or(Duration::from_secs(10));
+        if self
+            .last_health
+            .is_some_and(|last| last.elapsed() < interval)
+        {
+            return;
+        }
         let Some(active_index) = self.active_index else {
             if let Err(e) = self.try_recover(rejected).await {
                 debug!(error = %e, "ожидаем восстановления upstream");
@@ -824,7 +847,9 @@ impl UpstreamManager {
             }
             return;
         };
-        match self.upstreams[active_index].health_check().await {
+        let result = self.upstreams[active_index].health_check().await;
+        self.last_health = Some(Instant::now());
+        match result {
             Ok(()) => {
                 if self.failure_count > 0 {
                     info!(
@@ -905,6 +930,17 @@ impl UpstreamManager {
         anyhow::bail!("нет здоровых upstream")
     }
 
+    async fn stop_selection_probes(&mut self) {
+        if let Some(task) = self.health_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(task) = self.speed_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     pub async fn shutdown(&mut self) -> Result<()> {
         for task in self.recovery_tasks.iter().flatten() {
             task.abort();
@@ -915,14 +951,7 @@ impl UpstreamManager {
             }
         }
         let mut results = Vec::new();
-        if let Some(task) = self.health_task.take() {
-            task.abort();
-            let _ = task.await;
-        }
-        if let Some(task) = self.speed_task.take() {
-            task.abort();
-            let _ = task.await;
-        }
+        self.stop_selection_probes().await;
         if let Some(task) = self.https_task.take() {
             task.abort();
             let _ = task.await;
