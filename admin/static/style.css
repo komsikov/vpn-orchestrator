@@ -275,3 +275,8 @@ tbody td.address { color: var(--ink); font-size: 0.8rem; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
 }
+
+.warning { color: var(--danger); }
+.pages { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; margin-top: 16px; }
+.pages span { color: var(--muted); font-size: 0.88rem; }
+[inert] button { opacity: 0.55; }

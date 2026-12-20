@@ -1,7 +1,7 @@
 """Привилегированные операции панели управления VPN."""
 
 import base64
-import contextlib
+import hashlib
 from dataclasses import dataclass
 import fcntl
 import ipaddress
@@ -32,7 +32,10 @@ PROFILE_DIRS = {'wireguard': Path('/etc/wireguard'), 'amneziawg': Path('/etc/amn
 MAX_REQUEST = 128 * 1024
 MAX_PROFILE = 24 * 1024
 PEER_HEADER = re.compile(r'(?im)^[ \t]*\[peer\][ \t]*(?:#.*)?$')
-TABLE_HEADER = re.compile(r'(?m)^[ \t]*(\[\[[^\]\r\n]+\]\]|\[[^\]\r\n]+\])[ \t]*(?:#.*)?$')
+PAGE_SIZE = 50
+STOP_TIMEOUT = 130
+START_TIMEOUT = 20
+READY_TIMEOUT = 120
 INTERFACE_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,14}')
 AWG_NUMBERS = {'Jc', 'Jmin', 'Jmax', 'S1', 'S2', 'S3', 'S4'}
 AWG_HEADERS = {f'H{i}' for i in range(1, 5)}
@@ -42,6 +45,10 @@ ENVIRONMENT = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
 
 class UserError(Exception):
     pass
+
+
+class Conflict(UserError):
+    """Данные изменились или операция затрагивает чужой ресурс."""
 
 
 @dataclass(frozen=True)
@@ -56,6 +63,8 @@ class Runtime:
     client_mtu: int
     orchestrator: Path
     orchestrator_text: str
+    interface_config: str
+    peer_blocks: list[str]
 
     def device_number(self, address):
         first = self.subnet.network_address + (1 if self.subnet.prefixlen < 31 else 0)
@@ -64,7 +73,9 @@ class Runtime:
 
 def load_runtime():
     settings = load_settings()
-    raw = settings.orchestrator_config.read_text(encoding='utf-8')
+    if settings.orchestrator_config.is_symlink() or not settings.orchestrator_config.is_file():
+        raise UserError('Панели нужен обычный файл конфигурации оркестратора.')
+    raw = settings.orchestrator_config.read_bytes().decode('utf-8')
     try:
         server = tomllib.loads(raw)['server']
         interface = server['interface']
@@ -84,7 +95,9 @@ def load_runtime():
         raise UserError('Укажите абсолютный путь к входящему конфигу с именем интерфейса.')
     if not ingress.is_file() or ingress.is_symlink():
         raise UserError('Панели нужен обычный файл входящего конфига WireGuard.')
-    interface_config, _ = read_device_config(ingress)
+    if ingress.samefile(settings.orchestrator_config):
+        raise Conflict('Входящий интерфейс и оркестратор должны использовать разные файлы.')
+    interface_config, blocks = read_device_config(ingress)
     values = re.findall(r'(?im)^[ \t]*Address[ \t]*=[ \t]*([^#\n]+)', interface_config)
     try:
         addresses = [ipaddress.ip_interface(item.strip()) for value in values for item in value.split(',')]
@@ -95,7 +108,7 @@ def load_runtime():
         raise UserError('Укажите один IPv4-адрес входящего интерфейса из подсети [server].subnet.')
     return Runtime(
         interface, ingress, subnet, gateways.pop(), settings.endpoint, settings.endpoint_host,
-        settings.client_dns, settings.client_mtu, settings.orchestrator_config, raw,
+        settings.client_dns, settings.client_mtu, settings.orchestrator_config, raw, interface_config, blocks,
     )
 
 
@@ -136,24 +149,40 @@ def read_device_config(path):
     return raw[:headers[0].start()], blocks
 
 
+def peer_id(key):
+    return hashlib.sha256(base64.b64decode(key)).hexdigest()
+
+
 def peer_data(blocks, runtime):
+    if re.search(r'(?im)^[ \t]*(?:AllowedIPs|PublicKey)[ \t]*=', runtime.interface_config):
+        raise UserError('Проверьте секции [Peer] во входящем конфиге WireGuard.')
     devices = []
+    used_addresses = set()
+    used_keys = set()
     for block in blocks:
-        allowed = re.search(r'(?im)^[ \t]*AllowedIPs[ \t]*=[ \t]*([^#\r\n]+)', block)
-        public = re.search(r'(?im)^[ \t]*PublicKey[ \t]*=[ \t]*([^#\r\n]+)', block)
+        allowed = re.findall(r'(?im)^[ \t]*AllowedIPs[ \t]*=[ \t]*([^#\r\n]*)', block)
+        public = re.findall(r'(?im)^[ \t]*PublicKey[ \t]*=[ \t]*([^#\r\n]*)', block)
         title = re.search(r'(?m)^# Название: ([^\r\n]+)', block)
-        if not allowed or not public:
-            raise UserError('Один из профилей устройств во входящем конфиге не содержит адрес или ключ.')
-        address = ipaddress.IPv4Interface(allowed.group(1).strip())
+        if len(allowed) != 1 or ',' in allowed[0] or len(public) != 1 or not valid_key(public[0].strip()):
+            raise UserError('Каждому пиру нужны один публичный ключ и один IPv4-адрес /32.')
+        try:
+            address = ipaddress.IPv4Interface(allowed[0].strip())
+        except ValueError as exc:
+            raise UserError('Проверьте AllowedIPs устройств. Нужен один IPv4-адрес /32.') from exc
         if address.network.prefixlen != 32 or address.ip not in runtime.subnet or address.ip == runtime.gateway:
-            raise UserError('Во входящем конфиге найден профиль с адресом за пределами подсети устройств.')
+            raise UserError('Устройство должно иметь отдельный адрес /32 из подсети клиентов.')
+        key = public[0].strip()
+        # Адрес может перейти другому устройству, поэтому отзыв привязан к ключу пира.
+        identity = peer_id(key)
+        if identity in used_keys or address.ip in used_addresses:
+            raise UserError('Во входящем конфиге повторяются ключи или адреса устройств.')
+        used_keys.add(identity)
+        used_addresses.add(address.ip)
         devices.append({
-            'id': str(address.ip), 'address': str(address),
-            'name': title.group(1).strip() if title else f'Устройство {runtime.device_number(address.ip)}',
-            'public_key': public.group(1).strip(),
+            'id': identity, 'address': str(address),
+            'name': title.group(1).strip()[:64] if title else f'Устройство {runtime.device_number(address.ip)}',
+            'public_key': key,
         })
-    if len({device['id'] for device in devices}) != len(devices):
-        raise UserError('Во входящем конфиге обнаружены повторяющиеся адреса устройств.')
     return devices
 
 
@@ -177,51 +206,113 @@ def upstream_data(raw):
         raise UserError('Не удалось прочитать конфигурацию vpn-orchestrator.') from exc
 
 
-def active_interface(table):
-    result = command([IP, '-j', '-4', 'route', 'show', 'table', str(table), 'default'])
-    if result.returncode:
-        return None
-    routes = json.loads(result.stdout)
-    return next((route.get('dev') for route in routes if route.get('dev')), None)
+def route_status(table, configs, server, *, deadline=None):
+    """Интерфейс считается прямым только при совпадении с default в main."""
+    def routes(number):
+        result = command([IP, '-j', '-N', '-4', 'route', 'show', 'table', str(number), 'default'],
+                         timeout=remaining(deadline, 4) if deadline is not None else 4)
+        if result.returncode:
+            if b'FIB table does not exist' in result.stderr:
+                return []
+            raise UserError('Не удалось прочитать таблицу маршрутов.')
+        return json.loads(result.stdout)
+
+    try:
+        current = routes(table)
+        if current == []:
+            return 'none', None
+        if not isinstance(current, list) or len(current) != 1:
+            return 'unknown', None
+        route = current[0]
+        interface = route.get('dev')
+        if not interface or interface == server or str(route.get('protocol')) != '242':
+            return 'unknown', None
+        matches = [item for item in configs if item['interface'] == interface]
+        if matches:
+            if len(matches) == 1 and matches[0].get('enabled', True):
+                return 'vpn', interface
+            return 'unknown', None
+        if any(r.get('dev') == interface and r.get('gateway') == route.get('gateway')
+               for r in routes('main')):
+            return 'direct', interface
+    except (UserError, OSError, subprocess.TimeoutExpired, ValueError, TypeError, AttributeError):
+        pass
+    return 'unknown', None
 
 
-def state(_request, runtime):
-    _, blocks = read_device_config(runtime.ingress)
-    handshakes = command([WG, 'show', runtime.interface, 'latest-handshakes'])
+def page(items, number):
+    if type(number) is not int or number < 1:
+        raise UserError('Неверный номер страницы.')
+    pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
+    number = min(number, pages)
+    offset = (number - 1) * PAGE_SIZE
+    return items[offset:offset+PAGE_SIZE], {'number': number, 'pages': pages, 'total': len(items)}
+
+
+def state(request, runtime):
+    device_error = None
+    try:
+        peers = peer_data(runtime.peer_blocks, runtime)
+    except UserError as exc:
+        # Неподдерживаемые пиры не должны скрывать сведения о маршруте.
+        peers = []
+        device_error = str(exc)
+    devices, device_page = page(peers, request.get('devices_page', 1))
     times = {}
-    if handshakes.returncode == 0:
-        for row in handshakes.stdout.decode('ascii').splitlines():
-            public, when = row.split()
-            times[public] = int(when)
-    devices = []
+    if devices:
+        handshakes = command([WG, 'show', runtime.interface, 'latest-handshakes'])
+        if handshakes.returncode == 0:
+            for row in handshakes.stdout.decode('ascii').splitlines():
+                public, when = row.split()
+                times[public] = int(when)
     now = int(time.time())
-    for device in peer_data(blocks, runtime):
+    for device in devices:
         last = times.get(device.pop('public_key'), 0)
-        devices.append({**device, 'active': 0 < last and now-last < 180, 'last_handshake': last})
+        device.update(active=0 < last and now-last < 180, last_handshake=last)
 
     configs, table = upstream_data(runtime.orchestrator_text)
-    active = active_interface(table)
-    upstreams = [{
-        'id': item['interface'], 'name': item['name'], 'kind': item['type'],
-        'enabled': item.get('enabled', True), 'active': item['interface'] == active,
-        'replaceable': managed_upstream_path(item) is not None,
-        'toggleable': item['type'] in PROFILE_DIRS,
-    } for item in configs]
+    mode, interface = route_status(table, configs, runtime.interface)
+    active = interface if mode == 'vpn' else None
+    active_name = next((item['name'][:64] for item in configs if item['interface'] == active), None)
+    visible, upstream_page = page(configs, request.get('upstreams_page', 1))
+    upstreams = []
+    for item in visible:
+        try:
+            check_ownership(item, configs, runtime)
+            editable = item['type'] in PROFILE_DIRS
+        except UserError:
+            editable = False
+        upstreams.append({
+            'id': item['interface'][:15], 'name': item['name'][:64], 'kind': item['type'],
+            'enabled': item.get('enabled', True), 'active': item['interface'] == active,
+            'replaceable': editable and managed_upstream_path(item) is not None,
+            'toggleable': editable,
+        })
     return {
         'devices': devices, 'upstreams': upstreams, 'endpoint': runtime.endpoint,
-        'service_active': service_active(),
-        'active_upstream': active if any(item['active'] for item in upstreams) else None,
+        'devices_page': device_page, 'upstreams_page': upstream_page, 'device_error': device_error,
+        'service_active': service_active(), 'route_status': mode,
+        'active_upstream': active, 'active_name': active_name,
     }
 
 
-def atomic_write(path, data):
-    fd, filename = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+def stage_file(path, data, *, suffix=''):
+    fd, filename = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent, suffix=suffix)
     temporary = Path(filename)
     try:
         with os.fdopen(fd, 'wb') as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        return temporary
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write(path, data):
+    temporary = stage_file(path, data)
+    try:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -229,6 +320,9 @@ def atomic_write(path, data):
 
 def update_devices(candidate, runtime):
     message = 'WireGuard отклонил изменение. Проверьте состояние входящего интерфейса.'
+    expected = runtime.interface_config + ''.join(runtime.peer_blocks)
+    if runtime.ingress.read_text(encoding='utf-8') != expected:
+        raise Conflict('Файл WireGuard изменился. Обновите список устройств.')
     previous = output([WG_QUICK, 'strip', str(runtime.ingress)], message=message)
     with tempfile.TemporaryDirectory(prefix='.vpn-admin-', dir=runtime.ingress.parent) as directory:
         temp = Path(directory) / runtime.ingress.name
@@ -237,17 +331,23 @@ def update_devices(candidate, runtime):
         stripped = output([WG_QUICK, 'strip', str(temp)], message=message)
         try:
             output([WG, 'syncconf', runtime.interface, '/dev/stdin'], body=stripped, message=message)
+            if runtime.ingress.is_symlink() or runtime.ingress.read_text(encoding='utf-8') != expected:
+                raise Conflict('Во время применения изменился файл WireGuard. Проверьте конфигурацию.')
             os.replace(temp, runtime.ingress)
         except (UserError, OSError, subprocess.TimeoutExpired) as exc:
-            output([WG, 'syncconf', runtime.interface, '/dev/stdin'], body=previous,
-                   message='Не удалось восстановить список устройств в запущенном WireGuard.')
+            try:
+                output([WG, 'syncconf', runtime.interface, '/dev/stdin'], body=previous, message=message)
+            except (UserError, OSError, subprocess.TimeoutExpired) as rollback:
+                raise UserError('Применение не удалось. Не удалось восстановить список устройств в WireGuard.') from rollback
+            if isinstance(exc, Conflict):
+                raise
             raise UserError(message) from exc
 
 
 def create_device(request, runtime):
     name = string_field(request, 'name')
-    interface, blocks = read_device_config(runtime.ingress)
-    used = {ipaddress.IPv4Address(device['id']) for device in peer_data(blocks, runtime)}
+    interface, blocks = runtime.interface_config, runtime.peer_blocks
+    used = {ipaddress.IPv4Interface(device['address']).ip for device in peer_data(blocks, runtime)}
     address = next((ip for ip in runtime.subnet.hosts() if ip != runtime.gateway and ip not in used), None)
     if address is None:
         raise UserError('В подсети WireGuard больше нет свободных адресов.')
@@ -256,6 +356,8 @@ def create_device(request, runtime):
     public = output([WG, 'pubkey'], body=(private+'\n').encode('ascii'), message=message).decode('ascii').strip()
     preshared = output([WG, 'genpsk'], message=message).decode('ascii').strip()
     server_public = output([WG, 'show', runtime.interface, 'public-key'], message=message).decode('ascii').strip()
+    if not all(valid_key(value) for value in (private, public, preshared, server_public)):
+        raise UserError('Проверьте ключи входящего интерфейса WireGuard.')
     cidr = f'{address}/32'
     candidate = (interface+''.join(blocks)).rstrip()
     candidate += f'\n\n[Peer]\n# Название: {name}\nPublicKey = {public}\nPresharedKey = {preshared}\nAllowedIPs = {cidr}\n'
@@ -267,20 +369,20 @@ def create_device(request, runtime):
         'AllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n'
     )
     return {
-        'device': {'id': str(address), 'address': cidr, 'name': name},
+        'device': {'id': peer_id(public), 'address': cidr, 'name': name},
         'filename': f'vpn-{runtime.device_number(address):02d}.conf', 'config': profile,
     }
 
 
 def revoke_device(request, runtime):
-    interface, blocks = read_device_config(runtime.ingress)
+    interface, blocks = runtime.interface_config, runtime.peer_blocks
     selected = request.get('id')
     for index, device in enumerate(peer_data(blocks, runtime)):
         if device['id'] == selected:
-            del blocks[index]
-            update_devices(interface+''.join(blocks), runtime)
+            remaining_blocks = blocks[:index] + blocks[index+1:]
+            update_devices(interface+''.join(remaining_blocks), runtime)
             return {}
-    raise UserError('Устройство уже удалено или не найдено.')
+    raise Conflict('Профиль изменился или удалён. Обновите список устройств.')
 
 
 def valid_key(value):
@@ -397,25 +499,55 @@ def managed_upstream_path(item):
     return path if item.get('config_path') == str(path) else None
 
 
+def same_file(first, second):
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        return False
+
+
+def check_ownership(item, configs, runtime):
+    """Проверяем все записи, включая отключённые, до записи и остановки службы."""
+    interface = item['interface']
+    managed_config_path(item['type'], interface)
+    others = [entry for entry in configs if entry is not item]
+    if interface == runtime.interface or any(entry['interface'] == interface for entry in others):
+        raise Conflict('Имя интерфейса занято сервером или другим VPN. Проверьте конфигурацию.')
+    if 'config_path' not in item:
+        return
+    path = Path(item['config_path'])
+    if not path.is_absolute() or path.is_symlink() or (path.exists() and not path.is_file()):
+        raise Conflict('Для изменения VPN нужен обычный файл с абсолютным путём.')
+    protected = [runtime.ingress, runtime.orchestrator]
+    protected.extend(Path(entry['config_path']) for entry in others if entry.get('config_path'))
+    if any(same_file(path, other) for other in protected):
+        raise Conflict('Файл используется сервером или другим VPN. Изменение отменено.')
+
+
 def render_upstream(raw, configs, index, fields):
-    lines = []
-    for key, value in fields.items():
-        if not re.fullmatch(r'[a-z_]+', key) or type(value) not in (str, bool, int):
-            raise UserError('Этот VPN-конфиг использует параметры, недоступные для редактирования.')
-        lines.append(f'{key} = {json.dumps(value, ensure_ascii=False)}')
-    block = '[[upstream]]\n'+'\n'.join(lines)+'\n'
-    if index is None:
-        return raw.rstrip()+'\n\n'+block
-    headers = list(TABLE_HEADER.finditer(raw))
-    upstream_headers = [position for position, header in enumerate(headers) if header[1] == '[[upstream]]']
-    if len(upstream_headers) != len(configs):
-        raise UserError('Не удалось найти блок исходящего VPN в TOML.')
-    position = upstream_headers[index]
-    start = headers[position].start()
-    end = headers[position+1].start() if position+1 < len(headers) else len(raw)
-    if tomllib.loads(raw[start:end]).get('upstream') != [configs[index]]:
-        raise UserError('Не удалось проверить блок исходящего VPN в TOML.')
-    return raw[:start]+block+'\n'+raw[end:]
+    # Редактор нужен только операциям изменения TOML.
+    import tomlkit
+    from tomlkit.exceptions import TOMLKitError
+    expected = tomllib.loads(raw)
+    try:
+        document = tomlkit.parse(raw)
+        if index is None:
+            document['upstream'].append(fields)
+            expected['upstream'].append(fields)
+        else:
+            entry = document['upstream'][index]
+            for key, value in fields.items():
+                if configs[index].get(key) != value:
+                    entry[key] = value
+            expected['upstream'][index] = fields
+        candidate = tomlkit.dumps(document)
+        if tomllib.loads(candidate) != expected:
+            raise ValueError
+        return candidate
+    except (TOMLKitError, ValueError, TypeError, KeyError, IndexError) as exc:
+        raise UserError('Не удалось изменить TOML с сохранением остальных настроек.') from exc
 
 
 def available_interface(kind, configs, runtime):
@@ -424,72 +556,174 @@ def available_interface(kind, configs, runtime):
     start = 0 if kind == 'amneziawg' else 1
     for number in range(start, 32):
         interface = f'{prefix}{number}'
-        if interface not in used and not (Path('/sys/class/net') / interface).exists() and not managed_config_path(kind, interface).exists():
+        path = managed_config_path(kind, interface)
+        if interface not in used and not interface_exists(interface) and not os.path.lexists(path):
             return interface
     raise UserError('Не удалось подобрать свободное имя интерфейса для исходящего VPN.')
 
 
-def wait_upstream(table, enabled, probe):
-    deadline = time.monotonic()+13
+def interface_exists(name):
+    return (Path('/sys/class/net') / name).exists()
+
+
+def remaining(deadline, limit):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise UserError('Истекло время проверки исходящего VPN.')
+    return min(limit, left)
+
+
+def probe_ready(probe, expected_peer, deadline):
+    protocol = AWG if probe['type'] == 'amneziawg' else WG
+    name = probe['interface']
+    target = str(ipaddress.IPv4Address(probe.get('health_check_target', '8.8.8.8')))
+    timeout = min(probe.get('health_check_timeout', 3), 29)
+    ping = [PING, '-n', '-q', '-c', '1', '-W', str(timeout), '-I', name, target]
+    if command(ping, timeout=remaining(deadline, timeout + 1)).returncode:
+        return False
+    result = command([protocol, 'show', name, 'latest-handshakes'], timeout=remaining(deadline, 4))
+    if result.returncode:
+        return False
+    peers = {p: int(t) for p, t in (row.split() for row in result.stdout.splitlines() if row)}
+    if expected_peer is not None and set(peers) != {expected_peer.encode('ascii')}:
+        return False
+    return any(when > time.time() - 120 for when in peers.values())
+
+
+def wait_upstream(raw, server, *, probe=None, expected_peer=None, allow_direct=False):
+    configs, table = upstream_data(raw)
+    deadline = time.monotonic() + READY_TIMEOUT
     while time.monotonic() < deadline:
-        if service_active() and active_interface(table) in enabled:
-            if not probe:
+        status = command([SYSTEMCTL, 'is-active', '--quiet', SERVICE], timeout=remaining(deadline, 4))
+        if status.returncode == 0:
+            mode, _ = route_status(table, configs, server, deadline=deadline)
+            if mode == 'vpn' and (not probe or probe_ready(probe, expected_peer, deadline)):
                 return
-            ping = [PING, '-n', '-q', '-c', '1', '-W', '2', '-I', probe['interface'], probe.get('health_check_target', '1.1.1.1')]
-            if command(ping, timeout=4).returncode == 0:
-                if probe['type'] == 'xray':
-                    return
-                protocol = AWG if probe['type'] == 'amneziawg' else WG
-                status = command([protocol, 'show', probe['interface'], 'latest-handshakes'], timeout=3)
-                when = [int(row.split()[-1]) for row in status.stdout.splitlines() if row.split()]
-                if status.returncode == 0 and any(value > time.time()-120 for value in when):
-                    return
-        time.sleep(0.5)
-    raise UserError('Исходящий VPN не прошёл проверку связи.')
+            if mode == 'direct' and allow_direct:
+                return
+        time.sleep(remaining(deadline, 1))
+    raise UserError('Служба не подтвердила рабочий маршрут или подключение VPN.')
 
 
-def apply_upstreams(runtime, candidate, *, path=None, profile=None, probe=None):
-    configs, table = upstream_data(candidate)
-    enabled = {item['interface'] for item in configs if item.get('enabled', True)}
-    if not enabled:
+def stopped():
+    result = command([SYSTEMCTL, 'show', '--property=ActiveState', '--value', SERVICE])
+    return result.returncode == 0 and result.stdout.strip() == b'inactive'
+
+
+def stop_service():
+    output([SYSTEMCTL, 'stop', SERVICE], timeout=STOP_TIMEOUT,
+           message='Не удалось остановить оркестратор.')
+    if not stopped():
+        raise UserError('Остановка оркестратора не подтверждена.')
+
+
+def start_service():
+    output([SYSTEMCTL, 'start', SERVICE], timeout=START_TIMEOUT,
+           message='Не удалось запустить оркестратор.')
+
+
+APPLY_ERRORS = (UserError, OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired)
+
+
+def reason(error):
+    # Не передаём аргументы команд, содержимое файлов и диагностический stderr.
+    if isinstance(error, UserError):
+        return str(error)
+    if isinstance(error, subprocess.TimeoutExpired):
+        return 'Превышено время ожидания команды.'
+    return 'Не удалось прочитать или применить настройки.'
+
+
+def apply_upstreams(runtime, candidate, *, path=None, profile=None, probe=None,
+                    expected_peer=None, restart=True):
+    configs, _ = upstream_data(candidate)
+    if not any(item.get('enabled', True) for item in configs):
         raise UserError('Оставьте включённым хотя бы один исходящий VPN.')
-    previous_profile = path.read_bytes() if path is not None and path.exists() else None
-    message = 'Не удалось перезапустить vpn-orchestrator.'
-    modified = False
-    try:
-        output([SYSTEMCTL, 'stop', SERVICE], message=message, timeout=12)
-        modified = True
-        if path is not None:
-            atomic_write(path, profile.encode('utf-8'))
-        atomic_write(runtime.orchestrator, candidate.encode('utf-8'))
-        output([SYSTEMCTL, 'start', SERVICE], message=message, timeout=12)
-        wait_upstream(table, enabled, probe)
-    except (UserError, OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as exc:
+    previous = runtime.orchestrator_text
+    original = runtime.orchestrator.read_bytes()
+    if original.decode('utf-8') != previous:
+        raise Conflict('Конфигурация изменилась. Обновите список.')
+    changes = []
+    if path is not None:
+        changes.append((path, path.read_bytes() if path.exists() else None, profile.encode('utf-8')))
+    if candidate != previous:
+        changes.append((runtime.orchestrator, original, candidate.encode('utf-8')))
+    if restart:
+        if not service_active():
+            raise UserError('Сначала запустите оркестратор и проверьте его состояние.')
+        old_configs, table = upstream_data(previous)
+        mode, _ = route_status(table, old_configs, runtime.interface)
         try:
-            if modified:
-                try:
-                    command([SYSTEMCTL, 'stop', SERVICE], timeout=12)
-                except subprocess.TimeoutExpired:
-                    pass
-                atomic_write(runtime.orchestrator, runtime.orchestrator_text.encode('utf-8'))
-                if path is not None:
-                    if previous_profile is None:
-                        path.unlink(missing_ok=True)
-                    else:
-                        atomic_write(path, previous_profile)
-            output([SYSTEMCTL, 'start', SERVICE], message=message, timeout=12)
-            if not service_active():
-                raise UserError(message)
-        except (UserError, OSError, subprocess.TimeoutExpired) as rollback_error:
-            raise UserError('Не удалось вернуть прежнюю конфигурацию. Проверьте vpn-orchestrator через SSH.') from rollback_error
-        raise UserError('Новый исходящий VPN не запустился. Прежняя конфигурация восстановлена.') from exc
+            stop_service()
+        except APPLY_ERRORS as exc:
+            # При таймауте systemctl задача остановки может продолжаться в systemd.
+            raise UserError(f'{reason(exc)} Файлы не изменены. Проверьте состояние службы через SSH.') from exc
+
+    written = []
+    start_attempted = False
+    try:
+        # Оркестратор не снимает интерфейсы, созданные другим сервисом.
+        if path is not None and interface_exists(path.stem):
+            raise Conflict('Интерфейс управляется вне оркестратора. Файл оставлен без изменений.')
+        for filename, old, new in changes:
+            if filename.is_symlink() or (filename.read_bytes() if filename.exists() else None) != old:
+                raise Conflict('Файл изменился во время операции.')
+            # Копия рядом с файлом позволяет восстановить его через rename даже при полном диске.
+            backup = stage_file(filename, old, suffix='.rollback') if old is not None else None
+            try:
+                atomic_write(filename, new)
+            except APPLY_ERRORS:
+                if backup is not None:
+                    backup.unlink(missing_ok=True)
+                raise
+            written.append((filename, backup, new))
+        if restart:
+            start_attempted = True
+            start_service()
+            wait_upstream(candidate, runtime.interface, probe=probe, expected_peer=expected_peer)
+    except APPLY_ERRORS as exc:
+        failures = []
+        if start_attempted:
+            try:
+                stop_service()
+            except APPLY_ERRORS as stop_error:
+                raise UserError(f'{reason(exc)} Откат прерван. {reason(stop_error)} '
+                                'Проверьте службу и копии .rollback через SSH.') from stop_error
+        for filename, backup, applied in reversed(written):
+            try:
+                if filename.is_symlink() or filename.read_bytes() != applied:
+                    raise Conflict('Файл изменился после записи. Проверьте его вручную.')
+                if backup is None:
+                    filename.unlink()
+                else:
+                    os.replace(backup, filename)
+            except APPLY_ERRORS as rollback_error:
+                failures.append(f'{filename.name} — {reason(rollback_error)}')
+        if restart and not failures:
+            try:
+                start_service()
+                wait_upstream(previous, runtime.interface, allow_direct=mode == 'direct')
+            except APPLY_ERRORS as rollback_error:
+                failures.append(reason(rollback_error))
+        if failures:
+            details = ' '.join(failures)
+            raise UserError(f'{reason(exc)} Откат не подтверждён. {details} '
+                            'Проверьте службу и копии .rollback через SSH.') from exc
+        error_class = Conflict if isinstance(exc, Conflict) else UserError
+        raise error_class(f'{reason(exc)} Прежняя конфигурация восстановлена.') from exc
+    for _, backup, _ in written:
+        if backup is not None:
+            try:
+                backup.unlink(missing_ok=True)
+            except OSError:
+                print(f'Настройки применены. Удалите резервную копию {backup} вручную.', file=sys.stderr)
 
 
 def find_upstream(configs, interface):
-    for index, item in enumerate(configs):
-        if item['interface'] == interface:
-            return index, item
-    raise UserError('Исходящий VPN не найден.')
+    matches = [(index, item) for index, item in enumerate(configs) if item['interface'] == interface]
+    if len(matches) != 1:
+        raise Conflict('Туннель отсутствует или имя интерфейса неоднозначно. Обновите список.')
+    return matches[0]
 
 
 def set_upstream(request, runtime):
@@ -503,32 +737,27 @@ def set_upstream(request, runtime):
     index, previous = find_upstream(configs, requested_id) if requested_id else (None, {})
     if any(item['name'] == name and i != index for i, item in enumerate(configs)):
         raise UserError('VPN с таким названием уже существует.')
-    previous_path = None
     if previous:
-        previous_path = managed_upstream_path(previous)
-        if previous_path is None:
+        check_ownership(previous, configs, runtime)
+        if managed_upstream_path(previous) is None:
             raise UserError('Этот VPN-конфиг управляется вне панели.')
     interface = previous['interface'] if previous.get('type') == kind else available_interface(kind, configs, runtime)
     path = managed_config_path(kind, interface)
+    fields = {**previous, 'name': name, 'type': kind, 'interface': interface, 'config_path': str(path)}
+    other_configs = [item for item in configs if item is not previous]
+    check_ownership(fields, other_configs, runtime)
     profile = normalize_profile(request.get('config'), kind, interface, runtime)
     quick = AWG_QUICK if kind == 'amneziawg' else WG_QUICK
     with tempfile.TemporaryDirectory(prefix='.vpn-admin-', dir=path.parent) as directory:
         temp = Path(directory) / path.name
         atomic_write(temp, profile.encode('utf-8'))
         output([quick, 'strip', str(temp)], message='Утилита VPN не смогла прочитать конфигурацию.')
-    fields = {
-        'name': name, 'type': kind, 'interface': interface, 'config_path': str(path),
-        'health_check_interval': 10, 'health_check_timeout': 3, 'failover_threshold': 3,
-        'health_check_target': '1.1.1.1', **previous,
-    }
-    fields.update(name=name, type=kind, interface=interface, config_path=str(path))
     candidate = render_upstream(raw, configs, index, fields)
-    apply_upstreams(runtime, candidate, path=path, profile=profile, probe=fields if fields.get('enabled', True) else None)
-    if previous_path is not None and previous_path != path:
-        shared = any(i != index and item.get('config_path') == str(previous_path) for i, item in enumerate(configs))
-        if not shared:
-            with contextlib.suppress(OSError):
-                previous_path.unlink(missing_ok=True)
+    enabled = fields.get('enabled', True)
+    peer = next(line.split(' = ', 1)[1] for line in profile.splitlines() if line.startswith('PublicKey = '))
+    apply_upstreams(runtime, candidate, path=path, profile=profile, restart=enabled,
+                    probe=fields if enabled else None, expected_peer=peer)
+    # При смене протокола прежний файл мог быть создан вручную. Не удаляем его.
     return {}
 
 
@@ -541,6 +770,7 @@ def toggle_upstream(request, runtime):
     index, existing = find_upstream(configs, request.get('id'))
     if existing['type'] not in PROFILE_DIRS:
         raise UserError('Этот тип исходящего VPN доступен только для просмотра.')
+    check_ownership(existing, configs, runtime)
     if existing.get('enabled', True) == enabled:
         return {}
     fields = {**existing, 'enabled': enabled}
@@ -569,11 +799,11 @@ def main():
             try:
                 fcntl.flock(lock, lock_type | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise UserError('Изменение VPN уже выполняется. Повторите запрос после завершения.') from exc
+                raise Conflict('Изменение VPN уже выполняется. Повторите запрос после завершения.') from exc
             result = OPERATIONS[action](request, load_runtime())
         answer = {'ok': True, **result}
     except UserError as exc:
-        answer = {'ok': False, 'error': str(exc)}
+        answer = {'ok': False, 'error': str(exc), 'conflict': isinstance(exc, Conflict)}
     except (ValueError, TypeError, KeyError, UnicodeError):
         answer = {'ok': False, 'error': 'Проверьте формат указанных параметров и конфигурации VPN.'}
     except subprocess.TimeoutExpired:

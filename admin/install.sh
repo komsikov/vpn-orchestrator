@@ -32,6 +32,12 @@ fi
 
 install -d -o root -g root -m 0755 "$install_dir" "$install_dir/static"
 install -d -o root -g "$service_user" -m 0750 "$config_dir"
+
+# Оба сервиса используют одно окружение, доступное служебной учётной записи только на чтение.
+umask 022
+/usr/bin/python3 -Im venv "$install_dir/venv"
+"$install_dir/venv/bin/python" -Im pip install --disable-pip-version-check --only-binary=:all: \
+    -r "$source_dir/requirements.txt"
 install -o root -g root -m 0644 \
     "$source_dir/web.py" "$source_dir/settings.py" "$source_dir/set_password.py" "$install_dir/"
 install -o root -g root -m 0600 "$source_dir/helper.py" "$install_dir/helper.py"

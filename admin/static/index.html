@@ -24,9 +24,9 @@
       <p class="description">Управление устройствами и исходящими туннелями VPN.</p>
       <form id="login-form" class="login-form" action="/api/login" method="post" autocomplete="on">
         <label for="username">Логин</label>
-        <input id="username" name="username" type="text" autocomplete="username" maxlength="128" required>
+        <input id="username" name="username" type="text" autocomplete="username" maxlength="64" required>
         <label for="password">Пароль</label>
-        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="512" required>
+        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" required>
         <button type="submit" class="button primary">Войти</button>
       </form>
       <p id="login-status" class="notice" role="status" hidden></p>
@@ -66,7 +66,7 @@
 
         <form id="device-form" class="editor" action="/api/devices" method="post" hidden>
           <label for="device-name">Имя устройства</label>
-          <input id="device-name" name="name" placeholder="Например, MacBook" maxlength="64" required>
+          <input id="device-name" name="name" placeholder="Например, MacBook" maxlength="60" required>
           <div class="form-actions">
             <button type="submit" class="button primary">Создать профиль</button>
             <button id="cancel-device" type="button" class="button secondary">Отмена</button>
@@ -95,6 +95,11 @@
             <tbody id="device-rows"></tbody>
           </table>
         </div>
+        <nav id="devices-pages" class="pages" aria-label="Страницы устройств" hidden>
+          <button type="button" class="button secondary" id="devices-previous">Назад</button>
+          <span id="devices-page" aria-live="polite"></span>
+          <button type="button" class="button secondary" id="devices-next">Далее</button>
+        </nav>
         <p id="devices-empty" class="empty">Загружаем устройства…</p>
       </section>
 
@@ -112,7 +117,7 @@
           <div class="editor-grid">
             <div class="field">
               <label for="upstream-name">Название</label>
-              <input id="upstream-name" name="name" maxlength="64" required>
+              <input id="upstream-name" name="name" maxlength="60" required>
             </div>
             <div class="field">
               <label for="upstream-kind">Протокол</label>
@@ -127,7 +132,7 @@
             <label class="button secondary file-control" for="upstream-file">Выбрать .conf</label>
             <input id="upstream-file" class="sr-only" type="file" accept=".conf,.txt,text/plain">
           </div>
-          <textarea id="upstream-config" name="config" rows="9" maxlength="65536" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="Вставь конфигурацию WireGuard или AmneziaWG" required></textarea>
+          <textarea id="upstream-config" name="config" rows="9" maxlength="24576" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="Вставь конфигурацию WireGuard или AmneziaWG" required></textarea>
           <div class="form-actions">
             <button type="submit" class="button primary">Применить</button>
             <button id="cancel-upstream" type="button" class="button secondary">Отмена</button>
@@ -147,6 +152,11 @@
             <tbody id="upstream-rows"></tbody>
           </table>
         </div>
+        <nav id="upstreams-pages" class="pages" aria-label="Страницы туннелей" hidden>
+          <button type="button" class="button secondary" id="upstreams-previous">Назад</button>
+          <span id="upstreams-page" aria-live="polite"></span>
+          <button type="button" class="button secondary" id="upstreams-next">Далее</button>
+        </nav>
         <p id="upstreams-empty" class="empty">Загружаем исходящие туннели…</p>
       </section>
     </section>

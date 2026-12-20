@@ -2,6 +2,8 @@
 
 const byId = (id) => document.getElementById(id);
 const ui = Object.fromEntries([
+  "devices-pages", "devices-page", "devices-previous", "devices-next",
+  "upstreams-pages", "upstreams-page", "upstreams-previous", "upstreams-next",
   "boot", "login", "login-form", "login-status", "username", "password", "logout",
   "dashboard", "dashboard-status", "endpoint", "active-upstream", "service-status", "refresh",
   "devices-tab", "upstreams-tab", "devices-panel", "upstreams-panel",
@@ -12,7 +14,10 @@ const ui = Object.fromEntries([
 ].map((id) => [id, byId(id)]));
 
 const dateFormat = new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short" });
-const protocols = { wireguard: "WireGuard", amneziawg: "AmneziaWG" };
+const protocols = { wireguard: "WireGuard", amneziawg: "AmneziaWG", xray: "Xray" };
+const pages = { devices: 1, upstreams: 1 };
+let stateReady = false;
+let deviceError = false;
 
 let session = null;
 let busy = false;
@@ -84,6 +89,9 @@ function closeUpstreamEditor(returnFocus = false) {
 
 function showLogin(message = "") {
   session = null;
+  sessionStorage.removeItem("vpn-operation");
+  stateReady = false;
+  pages.devices = pages.upstreams = 1;
   ui.boot.hidden = true;
   ui.dashboard.hidden = true;
   ui.logout.hidden = true;
@@ -116,7 +124,15 @@ async function showDashboard(current) {
   ui["active-upstream"].textContent = "Проверяем…";
   selectPanel("devices");
   notice(ui["dashboard-status"], "");
-  await refreshState();
+  const pending = current.operation || sessionStorage.getItem("vpn-operation");
+  if (pending) {
+    await withChange("Проверяем изменение туннеля…", async () => {
+      await waitForOperation(pending);
+      notice(ui["dashboard-status"], "Изменение туннеля применено.", "success");
+    }, { resume: true });
+  } else {
+    await refreshState();
+  }
 }
 
 function selectPanel(name) {
@@ -215,60 +231,134 @@ function renderUpstreams(upstreams) {
   ui["upstreams-empty"].textContent = "Добавь конфигурацию исходящего VPN.";
 }
 
+function updateControls() {
+  const updating = busy || Boolean(stateRequest);
+  ui.refresh.disabled = updating;
+  ui.logout.disabled = updating;
+  for (const name of ["devices", "upstreams"]) {
+    const blocked = updating || !stateReady || (name === "devices" && deviceError);
+    ui[`${name}-table`].inert = blocked;
+    ui[`${name}-pages`].inert = blocked;
+    const entity = name === "devices" ? "device" : "upstream";
+    ui[`${entity}-form`].inert = blocked;
+    ui[`create-${entity}`].disabled = blocked;
+  }
+}
+
+function renderPage(name, page) {
+  pages[name] = page.number;
+  ui[`${name}-pages`].hidden = page.pages <= 1;
+  ui[`${name}-page`].textContent = `${page.number} из ${page.pages} · всего ${page.total}`;
+  ui[`${name}-previous`].disabled = page.number === 1;
+  ui[`${name}-next`].disabled = page.number === page.pages;
+}
+
 function refreshState() {
   if (stateRequest || !session) return stateRequest;
-  ui.refresh.disabled = true;
-  const current = session;
-  stateRequest = loadState(current).finally(() => {
+  stateRequest = loadState(session).finally(() => {
     stateRequest = null;
-    if (!busy) ui.refresh.disabled = false;
+    updateControls();
   });
+  updateControls();
   return stateRequest;
+}
+
+function unavailable() {
+  stateReady = false;
+  ui.endpoint.textContent = "—";
+  ui["service-status"].textContent = "Статус недоступен";
+  ui["service-status"].className = "service-status";
+  ui["active-upstream"].textContent = "Данные устарели";
+  ui["active-upstream"].className = "warning";
+  for (const name of ["devices", "upstreams"]) {
+    ui[`${name}-table`].hidden = true;
+    ui[`${name}-pages`].hidden = true;
+    ui[`${name}-empty`].hidden = false;
+    ui[`${name}-empty`].textContent = "Обнови данные перед изменением настроек.";
+  }
+  ui["device-rows"].replaceChildren();
+  ui["upstream-rows"].replaceChildren();
 }
 
 async function loadState(current) {
   try {
-    const state = await api("/api/state");
+    const query = new URLSearchParams({ devices_page: pages.devices, upstreams_page: pages.upstreams });
+    const state = await api(`/api/state?${query}`);
     if (session !== current) return;
-    const upstreams = state.upstreams || [];
-    const active = upstreams.find((entry) => entry.active || entry.id === state.active_upstream);
-    if (state.endpoint) ui.endpoint.textContent = state.endpoint;
-    ui["active-upstream"].textContent = active?.name || state.active_upstream || "Туннель не выбран";
+    ui.endpoint.textContent = state.endpoint;
+    const route = {
+      vpn: state.active_name || state.active_upstream,
+      direct: "Прямой выход без VPN",
+      none: "Нет клиентского маршрута",
+    };
+    ui["active-upstream"].textContent = route[state.route_status] || "Маршрут неизвестен";
+    ui["active-upstream"].className = state.route_status === "vpn" ? "" : "warning";
     ui["service-status"].textContent = state.service_active ? "Служба работает" : "Служба остановлена";
     ui["service-status"].className = `service-status ${state.service_active ? "running" : "stopped"}`;
-    renderDevices(state.devices || []);
-    renderUpstreams(upstreams);
+    renderDevices(state.devices);
+    renderUpstreams(state.upstreams);
+    renderPage("devices", state.devices_page);
+    renderPage("upstreams", state.upstreams_page);
+    deviceError = Boolean(state.device_error);
+    if (deviceError) ui["devices-empty"].textContent = state.device_error;
+    stateReady = true;
   } catch (error) {
     if (session !== current) return;
     if (error.status === 401) showLogin("Сеанс завершён. Войди снова.");
     else {
-      ui["service-status"].textContent = "Статус недоступен";
-      ui["service-status"].className = "service-status";
-      if (ui["devices-table"].hidden) ui["devices-empty"].textContent = "Список устройств недоступен.";
-      if (ui["upstreams-table"].hidden) ui["upstreams-empty"].textContent = "Список туннелей недоступен.";
+      unavailable();
       notice(ui["dashboard-status"], error.message, "error");
     }
   }
 }
 
-async function withChange(pending, change) {
-  if (busy || !session) return;
-  busy = true;
-  const buttons = [ui.logout, ...ui.dashboard.querySelectorAll("button")];
-  for (const button of buttons) button.disabled = true;
-  notice(ui["dashboard-status"], pending);
+async function waitForOperation(id) {
+  if (!id) throw new ApiError("Не удалось получить номер операции. Обнови данные.", 0);
+  sessionStorage.setItem("vpn-operation", id);
   try {
-    if (stateRequest) await stateRequest;
-    if (!session) return;
+    while (true) {
+      const result = await api(`/api/operations/${encodeURIComponent(id)}`);
+      if (!result.operation) break;
+      notice(ui["dashboard-status"], `Применяем настройки VPN. Прошло ${result.elapsed} с. Можно перезагрузить страницу.`);
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+  } catch (error) {
+    if (error.status) sessionStorage.removeItem("vpn-operation");
+    throw error;
+  }
+  sessionStorage.removeItem("vpn-operation");
+}
+
+async function withChange(pending, change, { logout = false, resume = false } = {}) {
+  if (busy || stateRequest || !session || (!logout && !resume && !stateReady)) return;
+  busy = true;
+  updateControls();
+  const status = ui["dashboard-status"];
+  notice(status, pending);
+  const started = Date.now();
+  const timer = setInterval(() => {
+    if (sessionStorage.getItem("vpn-operation")) return;
+    const elapsed = Math.floor((Date.now() - started) / 1000);
+    notice(status, `${pending} Прошло ${elapsed} с. Дождись завершения операции.`);
+  }, 5000);
+  try {
     await change();
-    await refreshState();
+    clearInterval(timer);
+    if (session) await refreshState();
   } catch (error) {
     if (error.status === 401) showLogin("Сеанс завершён. Войди снова.");
-    else notice(ui["dashboard-status"], error.message, "error");
+    else {
+      if (!logout) {
+        if (error.status === 409) closeUpstreamEditor();
+        if (error.status === 400 || error.status === 409) await refreshState();
+        else unavailable();
+      }
+      notice(status, error.message, "error");
+    }
   } finally {
+    clearInterval(timer);
     busy = false;
-    for (const button of buttons) button.disabled = false;
-    if (stateRequest) ui.refresh.disabled = true;
+    updateControls();
   }
 }
 
@@ -285,6 +375,7 @@ async function createDevice(event) {
     notice(ui["dashboard-status"], "Укажи имя устройства.", "error");
     return;
   }
+  if (deviceError) return;
   await withChange("Создаём профиль…", async () => {
     const result = await api("/api/devices", { name });
     if (!result.config) throw new ApiError("Сервер создал устройство, но не вернул файл профиля.", 0);
@@ -296,9 +387,9 @@ async function createDevice(event) {
     ui["download-link"].download = filename;
     ui["download-title"].textContent = `Профиль «${result.device?.name || name}» готов`;
     ui["device-download"].hidden = false;
-    ui["download-link"].focus();
     notice(ui["dashboard-status"], "");
   });
+  if (downloadUrl) ui["download-link"].focus();
 }
 
 async function revokeDevice(device) {
@@ -350,7 +441,8 @@ async function saveUpstream(event) {
   }
   if (upstreamId !== null) input.id = upstreamId;
   await withChange("Применяем конфигурацию туннеля…", async () => {
-    await api("/api/upstreams", input);
+    const result = await api("/api/upstreams", input);
+    await waitForOperation(result.operation);
     closeUpstreamEditor();
     notice(ui["dashboard-status"], `Конфигурация «${input.name}» сохранена.`, "success");
   });
@@ -360,7 +452,8 @@ async function saveUpstream(event) {
 async function toggleUpstream(item) {
   const enabled = !item.enabled;
   await withChange(enabled ? "Включаем туннель…" : "Отключаем туннель…", async () => {
-    await api("/api/upstreams/toggle", { id: item.id, enabled });
+    const result = await api("/api/upstreams/toggle", { id: item.id, enabled });
+    await waitForOperation(result.operation);
     notice(ui["dashboard-status"], `Туннель «${item.name}» ${enabled ? "включён" : "отключён"}.`, "success");
   });
   if (!ui.dashboard.hidden) ui["create-upstream"].focus();
@@ -388,11 +481,20 @@ ui["login-form"].addEventListener("submit", async (event) => {
 ui.logout.addEventListener("click", () => withChange("Выходим из панели…", async () => {
   await api("/api/logout", {});
   showLogin();
-}));
+}, { logout: true }));
 ui.refresh.addEventListener("click", () => {
   notice(ui["dashboard-status"], "");
   refreshState();
 });
+for (const name of ["devices", "upstreams"]) {
+  for (const [direction, delta] of [["previous", -1], ["next", 1]]) {
+    ui[`${name}-${direction}`].addEventListener("click", () => {
+      if (!stateReady || busy || stateRequest) return;
+      pages[name] += delta;
+      refreshState();
+    });
+  }
+}
 ui["devices-tab"].addEventListener("click", () => selectPanel("devices"));
 ui["upstreams-tab"].addEventListener("click", () => selectPanel("upstreams"));
 ui["create-device"].addEventListener("click", openDeviceEditor);
