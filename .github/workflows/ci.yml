@@ -33,6 +33,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check Docker Hub description size
+        run: |
+          bytes=$(wc -c < docs/docker.md)
+          if (( bytes == 0 || bytes > 25000 )); then
+            echo "::error file=docs/docker.md::Описание Docker Hub должно занимать от 1 до 25000 байт. Сейчас $bytes."
+            exit 1
+          fi
+
       - name: Install Rust stable
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
@@ -148,6 +156,39 @@ jobs:
         run: |
           cosign sign --yes "${GHCR_IMAGE,,}@${DIGEST}"
           cosign sign --yes "${DOCKERHUB_IMAGE}@${DIGEST}"
+
+  dockerhub-description:
+    name: Docker Hub description
+    needs: docker
+    if: >-
+      github.repository == 'komsikov/vpn-orchestrator' &&
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      HAS_DESCRIPTION_TOKEN: ${{ secrets.DOCKERHUB_DESCRIPTION_TOKEN != '' }}
+    steps:
+      - name: Report disabled sync
+        if: env.HAS_DESCRIPTION_TOKEN != 'true'
+        run: echo "::notice::Пропускаем обновление описания Docker Hub, секрет DOCKERHUB_DESCRIPTION_TOKEN не задан."
+
+      - name: Checkout repository
+        if: env.HAS_DESCRIPTION_TOKEN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Update Docker Hub overview
+        if: env.HAS_DESCRIPTION_TOKEN == 'true'
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_DESCRIPTION_TOKEN }}
+          repository: donakan/vpn-orchestrator
+          readme-filepath: ./docs/docker.md
 
   release-notes:
     name: Release image instructions
