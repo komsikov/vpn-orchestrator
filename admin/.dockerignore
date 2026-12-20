@@ -1,0 +1,9 @@
+**
+!requirements.txt
+!worker-requirements.txt
+!settings.py
+!web.py
+!set_password.py
+!static/index.html
+!static/style.css
+!static/app.js

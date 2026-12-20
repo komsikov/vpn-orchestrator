@@ -6,6 +6,7 @@ from concurrent.futures import Future
 import ipaddress
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'admin'))
 import helper as h
+import managed
 import settings
 import web
 
@@ -313,7 +315,7 @@ class HelperTests(unittest.TestCase):
             self.config.write_text(self.toml)
             self.profile.write_text(PROFILE)
             with (
-                patch.object(h, 'stop_service', side_effect=[None, failure]),
+                patch.object(h.SYSTEMD, 'stop', side_effect=[None, failure]),
                 patch.object(h, 'wait_upstream', side_effect=h.UserError('сбой проверки')),
             ):
                 with self.assertRaisesRegex(h.UserError, 'сбой проверки.*Откат прерван'):
@@ -366,7 +368,12 @@ class HelperTests(unittest.TestCase):
         self.assertFalse(self.running)
 
     def test_failed_initial_stop_preserves_both_files(self):
-        with patch.object(h, 'stopped', return_value=False):
+        def still_running(args, **kw):
+            if args[1] == 'show':
+                return subprocess.CompletedProcess(args, 0, b'active', b'')
+            return self.fake(args, **kw)
+
+        with patch.object(h, 'command', side_effect=still_running):
             with self.assertRaisesRegex(h.UserError, 'Остановка.*не подтверждена.*Файлы не изменены'):
                 h.set_upstream(self.request, h.load_runtime())
         self.assertEqual(self.profile.read_text(), PROFILE)
@@ -423,6 +430,79 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(len(result['devices']), 50)
         self.assertLess(len(json.dumps(result, ensure_ascii=False).encode()), web.MAX_REPLY)
         self.assertNotIn('public_key', result['devices'][0])
+
+
+class ManagedTests(unittest.TestCase):
+    def setUp(self):
+        self.launch = self.enterContext(patch.object(subprocess, 'Popen'))
+        self.child = self.launch.return_value
+        self.child.poll.return_value = None
+        self.child.wait.return_value = 0
+        self.service = managed.ChildService('/etc/vpn-orchestrator/config.toml')
+
+    def test_only_one_child_and_idempotent_stop(self):
+        self.service.start()
+        self.assertTrue(self.service.active())
+        with self.assertRaises(h.UserError):
+            self.service.start()
+        self.launch.assert_called_once_with(
+            [managed.BINARY, '-c', self.service.config], stdin=subprocess.DEVNULL
+        )
+        self.service.stop()
+        self.service.close()
+        self.assertFalse(self.service.active())
+        self.child.terminate.assert_called_once()
+        self.child.wait.assert_called_once_with(timeout=h.STOP_TIMEOUT)
+
+    def test_unexpected_exit_detected_and_reaped_before_rollback(self):
+        self.service.start()
+        self.child.poll.return_value = 1
+        with self.assertRaisesRegex(h.UserError, 'завершился'):
+            self.service.active()
+        self.service.stop()
+        self.child.terminate.assert_not_called()
+        self.service.start()
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_timeout_keeps_owner_and_final_close_reaps_child(self):
+        self.service.start()
+        self.child.wait.side_effect = [subprocess.TimeoutExpired('child', h.STOP_TIMEOUT)] * 2 + [-9]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.service.stop()
+        self.assertTrue(self.service.active())
+        self.child.kill.assert_not_called()
+        with self.assertRaisesRegex(h.UserError, 'очистку'):
+            self.service.close()
+        self.child.kill.assert_called_once()
+        self.child.wait.assert_called_with(timeout=5)
+
+    def test_worker_accepts_only_existing_operations_and_limits_input(self):
+        for raw in [b'{"action":"stop"}', b'{"action":"start"}', b'{', b' ' * (h.MAX_REQUEST + 1)]:
+            self.assertFalse(h.dispatch(raw, self.service)['ok'])
+        self.launch.assert_not_called()
+
+    def test_internal_request_failure_does_not_stop_vpn_or_disclose_values(self):
+        client, server = socket.socketpair()
+        with client, server, patch.object(sys, 'stderr') as stderr:
+            client.settimeout(1)
+            with patch.object(h, 'dispatch', side_effect=RuntimeError('sensitive')):
+                managed.execute(server, b'{}', self.service)
+            response = json.loads(client.recv(1024))
+            self.assertFalse(response['ok'])
+            self.assertNotIn('sensitive', str(response))
+            self.assertNotIn('sensitive', str(stderr.write.call_args_list))
+            self.child.terminate.assert_not_called()
+
+    def test_client_disconnect_does_not_cancel_worker(self):
+        client, server = socket.socketpair()
+        with client, server:
+            client.sendall(b'{"action":"state"}')
+            client.shutdown(socket.SHUT_WR)
+            raw = managed.receive(server)
+            client.close()
+            with patch.object(h, 'dispatch', return_value={'ok': True}) as dispatch:
+                managed.execute(server, raw, self.service)
+            dispatch.assert_called_once_with(b'{"action":"state"}', self.service)
 
 
 class WebTests(unittest.TestCase):

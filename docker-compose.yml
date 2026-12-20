@@ -1,0 +1,54 @@
+services:
+  vpn-orchestrator:
+    extends:
+      file: docker-compose.standalone.yml
+      service: vpn-orchestrator
+    build:
+      target: managed
+    init: true
+    # Закончить возможное применение с откатом, затем остановить Rust.
+    stop_grace_period: 13m
+    volumes:
+      - &admin-settings
+        type: bind
+        source: ./admin-config.toml
+        target: /etc/vpn-orchestrator-admin/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - admin-socket:/run/vpn-admin
+
+  admin:
+    build: ./admin
+    init: true
+    platform: linux/amd64
+    network_mode: host
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    volumes:
+      - *admin-settings
+      - admin-auth:/var/lib/vpn-admin:ro
+      - admin-socket:/run/vpn-admin:ro
+    depends_on: [vpn-orchestrator]
+    restart: unless-stopped
+
+  # Выполняется только по явной команде docker compose run --rm admin-password.
+  admin-password:
+    profiles: [setup]
+    build: ./admin
+    platform: linux/amd64
+    network_mode: none
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    volumes:
+      - admin-auth:/var/lib/vpn-admin
+    entrypoint: [python3, -EsB, /opt/vpn-admin/set_password.py]
+
+volumes:
+  admin-auth:
+  admin-socket:

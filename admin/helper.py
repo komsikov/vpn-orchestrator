@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from typing import Protocol
 import unicodedata
 
 from settings import load_settings
@@ -51,6 +52,31 @@ class Conflict(UserError):
     """Данные изменились или операция затрагивает чужой ресурс."""
 
 
+class Service(Protocol):
+    def active(self, timeout: float = 8) -> bool: ...
+    def stop(self) -> None: ...
+    def start(self) -> None: ...
+
+
+class SystemdService:
+    def active(self, timeout=8):
+        return command([SYSTEMCTL, 'is-active', '--quiet', SERVICE], timeout=timeout).returncode == 0
+
+    def stop(self):
+        output([SYSTEMCTL, 'stop', SERVICE], timeout=STOP_TIMEOUT,
+               message='Не удалось остановить оркестратор.')
+        result = command([SYSTEMCTL, 'show', '--property=ActiveState', '--value', SERVICE])
+        if result.returncode or result.stdout.strip() != b'inactive':
+            raise UserError('Остановка оркестратора не подтверждена.')
+
+    def start(self):
+        output([SYSTEMCTL, 'start', SERVICE], timeout=START_TIMEOUT,
+               message='Не удалось запустить оркестратор.')
+
+
+SYSTEMD = SystemdService()
+
+
 @dataclass(frozen=True)
 class Runtime:
     interface: str
@@ -65,13 +91,14 @@ class Runtime:
     orchestrator_text: str
     interface_config: str
     peer_blocks: list[str]
+    service: Service
 
     def device_number(self, address):
         first = self.subnet.network_address + (1 if self.subnet.prefixlen < 31 else 0)
         return int(address) - int(first) + (address < self.gateway)
 
 
-def load_runtime():
+def load_runtime(service=SYSTEMD):
     settings = load_settings()
     if settings.orchestrator_config.is_symlink() or not settings.orchestrator_config.is_file():
         raise UserError('Панели нужен обычный файл конфигурации оркестратора.')
@@ -108,7 +135,7 @@ def load_runtime():
         raise UserError('Укажите один IPv4-адрес входящего интерфейса из подсети [server].subnet.')
     return Runtime(
         interface, ingress, subnet, gateways.pop(), settings.endpoint, settings.endpoint_host,
-        settings.client_dns, settings.client_mtu, settings.orchestrator_config, raw, interface_config, blocks,
+        settings.client_dns, settings.client_mtu, settings.orchestrator_config, raw, interface_config, blocks, service,
     )
 
 
@@ -184,10 +211,6 @@ def peer_data(blocks, runtime):
             'public_key': key,
         })
     return devices
-
-
-def service_active():
-    return command([SYSTEMCTL, 'is-active', '--quiet', SERVICE]).returncode == 0
 
 
 def upstream_data(raw):
@@ -291,7 +314,7 @@ def state(request, runtime):
     return {
         'devices': devices, 'upstreams': upstreams, 'endpoint': runtime.endpoint,
         'devices_page': device_page, 'upstreams_page': upstream_page, 'device_error': device_error,
-        'service_active': service_active(), 'route_status': mode,
+        'service_active': runtime.service.active(), 'route_status': mode,
         'active_upstream': active, 'active_name': active_name,
     }
 
@@ -590,12 +613,11 @@ def probe_ready(probe, expected_peer, deadline):
     return any(when > time.time() - 120 for when in peers.values())
 
 
-def wait_upstream(raw, server, *, probe=None, expected_peer=None, allow_direct=False):
+def wait_upstream(raw, server, *, service=SYSTEMD, probe=None, expected_peer=None, allow_direct=False):
     configs, table = upstream_data(raw)
     deadline = time.monotonic() + READY_TIMEOUT
     while time.monotonic() < deadline:
-        status = command([SYSTEMCTL, 'is-active', '--quiet', SERVICE], timeout=remaining(deadline, 4))
-        if status.returncode == 0:
+        if service.active(timeout=remaining(deadline, 4)):
             mode, _ = route_status(table, configs, server, deadline=deadline)
             if mode == 'vpn' and (not probe or probe_ready(probe, expected_peer, deadline)):
                 return
@@ -603,23 +625,6 @@ def wait_upstream(raw, server, *, probe=None, expected_peer=None, allow_direct=F
                 return
         time.sleep(remaining(deadline, 1))
     raise UserError('Служба не подтвердила рабочий маршрут или подключение VPN.')
-
-
-def stopped():
-    result = command([SYSTEMCTL, 'show', '--property=ActiveState', '--value', SERVICE])
-    return result.returncode == 0 and result.stdout.strip() == b'inactive'
-
-
-def stop_service():
-    output([SYSTEMCTL, 'stop', SERVICE], timeout=STOP_TIMEOUT,
-           message='Не удалось остановить оркестратор.')
-    if not stopped():
-        raise UserError('Остановка оркестратора не подтверждена.')
-
-
-def start_service():
-    output([SYSTEMCTL, 'start', SERVICE], timeout=START_TIMEOUT,
-           message='Не удалось запустить оркестратор.')
 
 
 APPLY_ERRORS = (UserError, OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired)
@@ -649,12 +654,12 @@ def apply_upstreams(runtime, candidate, *, path=None, profile=None, probe=None,
     if candidate != previous:
         changes.append((runtime.orchestrator, original, candidate.encode('utf-8')))
     if restart:
-        if not service_active():
+        if not runtime.service.active():
             raise UserError('Сначала запустите оркестратор и проверьте его состояние.')
         old_configs, table = upstream_data(previous)
         mode, _ = route_status(table, old_configs, runtime.interface)
         try:
-            stop_service()
+            runtime.service.stop()
         except APPLY_ERRORS as exc:
             # При таймауте systemctl задача остановки может продолжаться в systemd.
             raise UserError(f'{reason(exc)} Файлы не изменены. Проверьте состояние службы через SSH.') from exc
@@ -679,13 +684,13 @@ def apply_upstreams(runtime, candidate, *, path=None, profile=None, probe=None,
             written.append((filename, backup, new))
         if restart:
             start_attempted = True
-            start_service()
-            wait_upstream(candidate, runtime.interface, probe=probe, expected_peer=expected_peer)
+            runtime.service.start()
+            wait_upstream(candidate, runtime.interface, service=runtime.service, probe=probe, expected_peer=expected_peer)
     except APPLY_ERRORS as exc:
         failures = []
         if start_attempted:
             try:
-                stop_service()
+                runtime.service.stop()
             except APPLY_ERRORS as stop_error:
                 raise UserError(f'{reason(exc)} Откат прерван. {reason(stop_error)} '
                                 'Проверьте службу и копии .rollback через SSH.') from stop_error
@@ -701,8 +706,8 @@ def apply_upstreams(runtime, candidate, *, path=None, profile=None, probe=None,
                 failures.append(f'{filename.name} — {reason(rollback_error)}')
         if restart and not failures:
             try:
-                start_service()
-                wait_upstream(previous, runtime.interface, allow_direct=mode == 'direct')
+                runtime.service.start()
+                wait_upstream(previous, runtime.interface, service=runtime.service, allow_direct=mode == 'direct')
             except APPLY_ERRORS as rollback_error:
                 failures.append(reason(rollback_error))
         if failures:
@@ -785,9 +790,8 @@ OPERATIONS = {
 }
 
 
-def main():
+def dispatch(raw, service):
     try:
-        raw = sys.stdin.buffer.readline(MAX_REQUEST+1)
         if len(raw) > MAX_REQUEST:
             raise UserError('Запрос превышает допустимый размер.')
         request = json.loads(raw)
@@ -800,7 +804,7 @@ def main():
                 fcntl.flock(lock, lock_type | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise Conflict('Изменение VPN уже выполняется. Повторите запрос после завершения.') from exc
-            result = OPERATIONS[action](request, load_runtime())
+            result = OPERATIONS[action](request, load_runtime(service))
         answer = {'ok': True, **result}
     except UserError as exc:
         answer = {'ok': False, 'error': str(exc), 'conflict': isinstance(exc, Conflict)}
@@ -810,9 +814,10 @@ def main():
         answer = {'ok': False, 'error': 'Сетевая команда не завершилась вовремя.'}
     except OSError:
         answer = {'ok': False, 'error': 'Не удалось прочитать или сохранить настройки VPN.'}
-    print(json.dumps(answer, ensure_ascii=False), flush=True)
+    return answer
 
 
 if __name__ == '__main__':
     os.umask(0o077)
-    main()
+    answer = dispatch(sys.stdin.buffer.readline(MAX_REQUEST + 1), SYSTEMD)
+    print(json.dumps(answer, ensure_ascii=False), flush=True)

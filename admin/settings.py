@@ -3,14 +3,15 @@
 from dataclasses import dataclass
 import hashlib
 import ipaddress
+import os
 from pathlib import Path
 import re
 import tomllib
 
 
 SETTINGS_PATH = Path('/etc/vpn-orchestrator-admin/config.toml')
-AUTH_PATH = Path('/etc/vpn-orchestrator-admin/auth.json')
-WORKER_SOCKET = '/run/vpn-admin-worker.sock'
+AUTH_PATH = Path(os.environ.get('VPN_ADMIN_AUTH', '/etc/vpn-orchestrator-admin/auth.json'))
+WORKER_SOCKET = os.environ.get('VPN_ADMIN_SOCKET', '/run/vpn-admin-worker.sock')
 HOST_LABEL = re.compile(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?')
 PRIVATE_NETWORKS = tuple(map(ipaddress.IPv4Network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 
