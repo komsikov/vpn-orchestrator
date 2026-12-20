@@ -114,7 +114,7 @@ health_interval = 15
 health_timeout = 2
 health_probe_count = 5
 https_enabled = true
-# Проверка доступности нужных сервисов через каждый upstream.
+# HTTPS-пробы через upstream с подготовленным маршрутом проб.
 # Все URL имеют одинаковый вес в HTTPS-score.
 https_targets = [
   "https://www.youtube.com/generate_204",

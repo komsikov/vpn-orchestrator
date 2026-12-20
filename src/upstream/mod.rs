@@ -120,6 +120,11 @@ struct SpeedMeasurement {
     result: Result<monitor::QualityResult>,
 }
 
+enum Activation {
+    Startup,
+    WithPostCheck,
+}
+
 const RECOVERY_BASE_MS: u64 = 10_000;
 const RECOVERY_MAX_MS: u64 = 300_000;
 
@@ -289,14 +294,15 @@ impl UpstreamManager {
             }
             let upstream = &self.upstreams[i];
             match upstream.health_check().await {
-                Ok(()) => match self.activate(i).await {
+                Ok(()) => match self.activate(i, Activation::Startup).await {
                     Ok(()) => return Ok(()),
                     Err(error) => {
-                        warn!(error = %error, "начальная активация не удалась; пробуем следующий upstream")
+                        warn!(upstream = self.upstreams[i].name(), error = %format!("{error:#}"),
+                              "начальная активация не удалась, пробуем следующий upstream")
                     }
                 },
                 Err(e) => {
-                    warn!(upstream = upstream.name(), error = %e, "health check не прошёл");
+                    warn!(upstream = upstream.name(), error = %format!("{e:#}"), "health check не прошёл");
                 }
             }
         }
@@ -304,51 +310,81 @@ impl UpstreamManager {
         Ok(())
     }
 
-    async fn configure_exit(&mut self, route: ExitRoute) -> Result<()> {
-        let result: Result<()> = async {
-            if let Some(routing) = &self.routing {
-                routing.set_exit_route(&route).await?;
-            }
-            if let Some(nat) = self.nat.as_mut() {
-                nat.switch_interface(&route.interface).await?;
-            } else {
-                self.nat = Some(
-                    NatSetup::apply(
-                        &self.server_interface,
-                        &route.interface,
-                        &self.server_subnet,
-                        self.use_nftables,
-                        self.masquerade,
-                    )
-                    .await?,
-                );
-            }
-            Ok(())
+    async fn apply_exit(&mut self, route: &ExitRoute) -> Result<()> {
+        self.routing
+            .as_ref()
+            .context("маршрутизация недоступна")?
+            .set_exit_route(route)
+            .await?;
+        if let Some(nat) = self.nat.as_mut() {
+            return nat.switch_interface(&route.interface).await;
         }
-        .await;
-        if let Err(error) = result {
-            let rollback: Result<()> = async {
-                if let (Some(previous), Some(routing)) = (&self.exit_route, &self.routing) {
-                    if let Some(nat) = &mut self.nat {
-                        nat.switch_interface(&previous.interface).await?;
-                    }
-                    routing.set_exit_route(previous).await?;
-                } else if let Some(routing) = &self.routing {
-                    routing.suspend().await?;
-                }
-                Ok(())
+        self.nat = Some(
+            NatSetup::apply(
+                &self.server_interface,
+                &route.interface,
+                &self.server_subnet,
+                self.use_nftables,
+                self.masquerade,
+            )
+            .await?,
+        );
+        Ok(())
+    }
+
+    async fn restore_previous_exit(&mut self) -> Result<()> {
+        let routing = self.routing.as_ref().context("маршрутизация недоступна")?;
+        if let Some(previous) = &self.exit_route {
+            if let Some(nat) = &mut self.nat {
+                nat.switch_interface(&previous.interface).await?;
             }
-            .await;
-            if let Err(rollback) = rollback {
-                self.active_index = None;
+            return routing.set_exit_route(previous).await;
+        }
+        let suspend = routing.suspend().await;
+        let Some(nat) = &self.nat else {
+            return suspend;
+        };
+        let cleanup = nat.cleanup().await;
+        if cleanup.is_ok() {
+            self.nat = None;
+        }
+        crate::util::cleanup_result(vec![suspend, cleanup])
+    }
+
+    async fn configure_exit(&mut self, route: ExitRoute, verify: Option<usize>) -> Result<()> {
+        // До подтверждения сохраняем прежний выход для отката, в том числе
+        // прямой маршрут при восстановлении VPN после полного отказа.
+        let mut result = self.apply_exit(&route).await;
+        if let (Ok(()), Some(index)) = (&result, verify) {
+            time::sleep(Duration::from_secs(1)).await;
+            let upstream = &self.upstreams[index];
+            if let Err(error) = upstream.health_check().await {
+                warn!(event = "vpn_verification_failed", upstream = upstream.name(),
+                      interface = upstream.interface(), verification = "post_activation_ping",
+                      error = %format!("{error:#}"), "проверка после применения маршрута и NAT не прошла");
+                let error = error.context("проверка upstream после активации");
+                // При повторной активации прежние правила уже применены.
+                if self.exit_route.as_ref() == Some(&route) {
+                    return Err(error);
+                }
+                result = Err(error);
+            }
+        }
+        if let Err(mut error) = result {
+            if let Err(rollback) = self.restore_previous_exit().await {
+                self.clear_active();
                 self.direct_fallback = false;
                 self.exit_route = None;
+                self.publish_metrics();
+                error = error.context(format!(
+                    "восстановление NAT/маршрута также не удалось: {rollback:#}"
+                ));
                 if let Some(routing) = &self.routing {
-                    let _ = routing.suspend().await;
+                    if let Err(suspend) = routing.suspend().await {
+                        error = error
+                            .context(format!("очистка маршрутов также не удалась: {suspend:#}"));
+                    }
                 }
-                return Err(error.context(format!(
-                    "восстановление NAT/маршрута также не удалось: {rollback}"
-                )));
             }
             return Err(error);
         }
@@ -356,13 +392,20 @@ impl UpstreamManager {
         Ok(())
     }
 
-    async fn activate(&mut self, index: usize) -> Result<()> {
+    async fn activate(&mut self, index: usize, mode: Activation) -> Result<()> {
         let interface = self.upstreams[index].interface().to_string();
         let name = self.upstreams[index].name().to_string();
-        self.configure_exit(ExitRoute {
-            interface: interface.clone(),
-            gateway: None,
-        })
+        let verify = match mode {
+            Activation::Startup => None,
+            Activation::WithPostCheck => Some(index),
+        };
+        self.configure_exit(
+            ExitRoute {
+                interface: interface.clone(),
+                gateway: None,
+            },
+            verify,
+        )
         .await?;
         self.active_index = Some(index);
         self.speed_selector.set_active(index);
@@ -372,7 +415,8 @@ impl UpstreamManager {
             m.set_selector_active(index);
         }
         if let Some(since) = self.outage_since.take() {
-            info!(event = "vpn_restored", upstream = %name, outage_secs = since.elapsed().as_secs(), "VPN восстановлен; прямой выход отключён");
+            info!(event = "vpn_restored", upstream = %name, outage_secs = since.elapsed().as_secs(),
+                  verification = "post_activation_ping", "VPN восстановлен, прямой выход отключён");
         }
         self.last_outage_log = None;
         info!(event = "vpn_activated", upstream = %name, interface = %interface, "активный upstream");
@@ -380,12 +424,16 @@ impl UpstreamManager {
         Ok(())
     }
 
-    async fn enter_outage(&mut self) {
+    fn clear_active(&mut self) {
         self.active_index = None;
         self.speed_selector.clear_active();
         if let Some(m) = &mut self.monitor {
             m.clear_selector_active();
         }
+    }
+
+    async fn enter_outage(&mut self) {
+        self.clear_active();
         if self.outage_since.is_none() {
             self.outage_since = Some(std::time::Instant::now());
             self.last_outage_log = self.outage_since;
@@ -398,7 +446,7 @@ impl UpstreamManager {
         let result: Result<()> = async {
             let route = self.routing.as_ref().unwrap().direct_route(&self.server_interface).await?;
             if !self.direct_fallback || self.exit_route.as_ref() != Some(&route) {
-                self.configure_exit(route.clone()).await?;
+                self.configure_exit(route.clone(), None).await?;
                 self.direct_fallback = true;
                 warn!(event = "direct_fallback_enabled", interface = %route.interface, gateway = ?route.gateway,
                       "VPN недоступен; включён прямой выход через основной интерфейс без VPN");
@@ -552,7 +600,7 @@ impl UpstreamManager {
                 .map(|i| self.upstreams[i].health_check_interval())
                 .unwrap_or(Duration::from_secs(10));
             if last_health.is_none_or(|t| t.elapsed() >= health_interval) {
-                self.check_active().await;
+                self.check_active(None).await;
                 last_health = Some(std::time::Instant::now());
             }
             let monitor_due = self.monitor.as_ref().is_some_and(|m| {
@@ -582,7 +630,10 @@ impl UpstreamManager {
                 for i in 0..self.upstreams.len() {
                     self.request_recovery(i);
                 }
-                self.health_task = Some(self.monitor.as_ref().unwrap().start_health_probes());
+                self.health_task = self
+                    .monitor
+                    .as_ref()
+                    .map(|m| m.start_health_probes(self.active_index));
                 last_monitor = Some(std::time::Instant::now());
             }
             let https_due = self.monitor.as_ref().is_some_and(|m| {
@@ -591,12 +642,10 @@ impl UpstreamManager {
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(m.https_interval_secs()))
             });
             if https_due && self.https_task.is_none() {
-                self.https_task = Some(
-                    self.monitor
-                        .as_ref()
-                        .expect("HTTPS task requires monitor")
-                        .start_https_probes(),
-                );
+                self.https_task = self
+                    .monitor
+                    .as_ref()
+                    .map(|m| m.start_https_probes(&self.ready));
                 last_https = Some(std::time::Instant::now());
             }
             if self.speed_test.enabled
@@ -738,47 +787,38 @@ impl UpstreamManager {
             return;
         }
         if let Err(e) = self.upstreams[to_idx].health_check().await {
-            warn!(candidate = %d.to_name, error = %e, "preflight failed — переключение отменено");
+            warn!(candidate = %d.to_name, error = %format!("{e:#}"), "preflight failed — переключение отменено");
             if let Some(ref mut m) = self.monitor {
                 m.set_selector_active(from_idx);
             }
             return;
         }
 
-        let old_index = self.active_index;
-        if let Err(e) = self.activate(to_idx).await {
-            error!(upstream = %d.to_name, error = %e, "ошибка активации при switch");
-            if let Some(ref mut m) = self.monitor {
-                m.set_selector_active(from_idx);
-            }
-            return;
-        }
-
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let active_interface = self.upstreams[to_idx].interface().to_string();
-        match self.upstreams[to_idx].health_check().await {
-            Ok(_) => {
-                info!(event = "vpn_switch_verified", source, to = %d.to_name,
-                      interface = %active_interface, verification = "post_activation_ping",
-                      "verify passed — переключение подтверждено");
+        match self.activate(to_idx, Activation::WithPostCheck).await {
+            Ok(()) => {
+                info!(event = "vpn_switch_verified", source, from = %d.from_name, to = %d.to_name,
+                            interface = self.upstreams[to_idx].interface(), verification = "post_activation_ping",
+                            "переключение подтверждено")
             }
             Err(e) => {
-                error!(to = %d.to_name, interface = %active_interface, error = %e, "verify failed — rollback");
-                if let Some(prev) = old_index {
-                    if self.upstreams[prev].health_check().await.is_ok()
-                        && self.activate(prev).await.is_ok()
-                    {
-                        return;
+                error!(upstream = %d.to_name, error = %format!("{e:#}"), "ошибка активации при switch");
+                if self.active_index == Some(from_idx) {
+                    self.speed_selector.set_active(from_idx);
+                    if let Some(m) = &mut self.monitor {
+                        m.set_selector_active(from_idx);
                     }
+                    // При успешном откате сохраняем порог отказов прежнего выхода.
+                    self.check_active(Some(to_idx)).await;
+                } else {
+                    self.failover(from_idx, Some(to_idx)).await;
                 }
-                self.failover().await;
             }
         }
     }
 
-    async fn check_active(&mut self) {
+    async fn check_active(&mut self, rejected: Option<usize>) {
         let Some(active_index) = self.active_index else {
-            if let Err(e) = self.try_recover().await {
+            if let Err(e) = self.try_recover(rejected).await {
                 debug!(error = %e, "ожидаем восстановления upstream");
                 self.enter_outage().await;
             }
@@ -798,34 +838,52 @@ impl UpstreamManager {
             Err(e) => {
                 self.failure_count = self.failure_count.saturating_add(1);
                 let threshold = self.upstreams[active_index].failover_threshold();
-                warn!(upstream = self.upstreams[active_index].name(), error = %e, failures = self.failure_count, threshold, "health check failed");
+                warn!(upstream = self.upstreams[active_index].name(), error = %format!("{e:#}"),
+                      failures = self.failure_count, threshold, "health check failed");
                 if self.failure_count >= threshold {
-                    self.failover().await;
+                    self.failover(active_index, rejected).await;
                 }
             }
         }
     }
 
-    async fn failover(&mut self) {
-        let previous = self
-            .active_index
-            .map(|i| self.upstreams[i].name().to_string());
-        warn!(event = "vpn_failover_started", from = ?previous, failures = self.failure_count,
-              "аварийный поиск доступного upstream");
-        if let Err(e) = self.try_recover().await {
-            warn!(event = "vpn_failover_failed", from = ?previous, error = %e,
-                  "VPN failover не удался");
-            self.enter_outage().await;
-        } else {
-            info!(event = "vpn_failover_completed", from = ?previous,
-                  to = self.active_index.map(|i| self.upstreams[i].name()),
-                  verification = "pre_activation_ping_only",
-                  "аварийная активация upstream завершена");
+    async fn failover(&mut self, previous: usize, rejected: Option<usize>) {
+        let from = self.upstreams[previous].name().to_string();
+        warn!(
+            event = "vpn_failover_started",
+            from,
+            failures = self.failure_count,
+            "аварийный поиск доступного upstream"
+        );
+        match self.try_recover(rejected).await {
+            Ok(index) => {
+                let action = if index == previous {
+                    "reactivation"
+                } else {
+                    "switch"
+                };
+                info!(
+                    event = "vpn_failover_completed",
+                    from,
+                    to = self.upstreams[index].name(),
+                    action,
+                    verification = "post_activation_ping",
+                    "аварийная активация upstream подтверждена"
+                );
+            }
+            Err(e) => {
+                warn!(event = "vpn_failover_failed", from, error = %e, "VPN failover не удался");
+                self.enter_outage().await;
+            }
         }
     }
 
-    async fn try_recover(&mut self) -> Result<()> {
+    async fn try_recover(&mut self, rejected: Option<usize>) -> Result<usize> {
         for i in 0..self.upstreams.len() {
+            // Селектор уже проверил этого кандидата в текущей попытке.
+            if rejected == Some(i) {
+                continue;
+            }
             let upstream = self.upstreams[i].clone();
             if let Err(e) = self.ensure_upstream_ready(i) {
                 debug!(upstream = upstream.name(), error = %e, "не удалось запустить");
@@ -833,12 +891,13 @@ impl UpstreamManager {
             }
             if let Err(error) = upstream.health_check().await {
                 debug!(event = "recovery_candidate_rejected", upstream = upstream.name(),
-                       error = %error, "health-check кандидата не прошёл");
+                       error = %format!("{error:#}"), "health-check кандидата не прошёл");
             } else {
-                match self.activate(i).await {
-                    Ok(()) => return Ok(()),
+                match self.activate(i, Activation::WithPostCheck).await {
+                    Ok(()) => return Ok(i),
                     Err(e) => {
-                        warn!(error = %e, "не удалось активировать upstream при восстановлении")
+                        warn!(upstream = upstream.name(), error = %format!("{e:#}"),
+                              "не удалось активировать upstream при восстановлении")
                     }
                 }
             }
@@ -858,12 +917,15 @@ impl UpstreamManager {
         let mut results = Vec::new();
         if let Some(task) = self.health_task.take() {
             task.abort();
+            let _ = task.await;
         }
         if let Some(task) = self.speed_task.take() {
             task.abort();
+            let _ = task.await;
         }
         if let Some(task) = self.https_task.take() {
             task.abort();
+            let _ = task.await;
         }
         if let Some(nat) = self.nat.take() {
             results.push(nat.cleanup().await.context("ошибка очистки NAT"));

@@ -41,12 +41,13 @@ pub async fn restore_existing_interface(name: &str) -> Result<bool> {
 
 pub async fn ping_check(interface: &str, target: &str, timeout_secs: u64) -> Result<f64> {
     let timeout_str = timeout_secs.to_string();
-    let output = crate::util::command_output(
-        Command::new("ping")
-            .kill_on_drop(true)
-            .env("LC_ALL", "C")
-            .args(["-I", interface, "-c", "1", "-W", &timeout_str, target]),
+    // -W ограничивает ожидание ответа, но не время жизни зависшей утилиты.
+    // Даём ей секунду на завершение, сохраняя общий предел сетевой команды.
+    let deadline = std::time::Duration::from_secs(timeout_secs.saturating_add(1).min(30));
+    let output = command_output_with_timeout(
+        Command::new("ping").args(["-I", interface, "-c", "1", "-W", &timeout_str, target]),
         None,
+        deadline,
     )
     .await
     .with_context(|| format!("ping -I {interface} -c 1 -W {timeout_str} {target}"))?;
@@ -115,7 +116,7 @@ pub async fn command_output(
     command_output_with_timeout(command, input, std::time::Duration::from_secs(30)).await
 }
 
-async fn command_output_with_timeout(
+pub(crate) async fn command_output_with_timeout(
     command: &mut Command,
     input: Option<&[u8]>,
     timeout: std::time::Duration,

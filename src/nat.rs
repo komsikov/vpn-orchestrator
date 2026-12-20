@@ -104,7 +104,7 @@ impl NatSetup {
             return Err(error);
         }
 
-        info!(upstream = new_upstream, "NAT переключён на новый upstream");
+        info!(upstream = new_upstream, "правила NAT и FORWARD обновлены");
         Ok(())
     }
 

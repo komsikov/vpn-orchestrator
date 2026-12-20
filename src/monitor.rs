@@ -12,6 +12,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
+use crate::util::command_output_with_timeout;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -216,6 +217,7 @@ pub struct MetricsSnapshot {
 pub type SharedMetrics = Arc<Mutex<MetricsSnapshot>>;
 
 pub(crate) struct HealthProbeOutcome {
+    vpn_index: usize,
     results: Vec<(Instant, Result<IcmpResult>)>,
 }
 
@@ -244,6 +246,7 @@ pub(crate) struct HttpsResult {
 pub(crate) struct HttpsProbeOutcome {
     vpn_index: usize,
     target: String,
+    timestamp: Instant,
     result: Result<HttpsResult>,
 }
 
@@ -508,10 +511,12 @@ async fn icmp_probe(
 ) -> Result<IcmpResult> {
     let count_str = count.to_string();
     let timeout_str = timeout_secs.to_string();
-    let output = Command::new("ping")
-        .kill_on_drop(true)
-        .env("LC_ALL", "C")
-        .args([
+    // Учитываем время отправки пакетов с интервалом 200 мс и завершение ping.
+    let deadline = Duration::from_secs(timeout_secs.saturating_add(1)).saturating_add(
+        Duration::from_millis(u64::from(count.saturating_sub(1)) * 200),
+    );
+    let output = command_output_with_timeout(
+        Command::new("ping").args([
             "-I",
             interface,
             "-c",
@@ -521,10 +526,20 @@ async fn icmp_probe(
             "-W",
             &timeout_str,
             target,
-        ])
-        .output()
-        .await
-        .with_context(|| format!("ping -I {interface} -c {count_str} {target}"))?;
+        ]),
+        None,
+        deadline,
+    )
+    .await
+    .with_context(|| format!("ping -I {interface} -c {count_str} {target}"))?;
+    // В iputils статус 1 означает отсутствие ответов. Ошибка самой утилиты
+    // должна оставаться видимой даже при пустом stdout.
+    anyhow::ensure!(
+        output.status.success() || output.status.code() == Some(1),
+        "ping: {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
     Ok(parse_ping_output(&String::from_utf8_lossy(&output.stdout)))
 }
 
@@ -534,9 +549,8 @@ pub(crate) async fn https_probe(
     timeout_secs: u64,
 ) -> Result<HttpsResult> {
     let timeout_str = timeout_secs.to_string();
-    let output = Command::new("curl")
-        .kill_on_drop(true)
-        .args([
+    let output = command_output_with_timeout(
+        Command::new("curl").args([
             "--disable",
             "--ipv4",
             "--noproxy",
@@ -552,10 +566,12 @@ pub(crate) async fn https_probe(
             "--max-time",
             &timeout_str,
             url,
-        ])
-        .output()
-        .await
-        .with_context(|| format!("curl https probe via {interface}"))?;
+        ]),
+        None,
+        Duration::from_secs(timeout_secs.saturating_add(1)),
+    )
+    .await
+    .with_context(|| format!("curl https probe via {interface}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let status_code = stdout.trim().parse::<u16>().ok();
     // 4xx подтверждает, что DNS, TLS и маршрут до сервиса работают. Такие ответы
@@ -952,21 +968,31 @@ impl Monitor {
         self.config.https_interval
     }
 
-    pub(crate) fn start_health_probes(&self) -> JoinHandle<Vec<HealthProbeOutcome>> {
-        let interfaces: Vec<_> = self.metrics.iter().map(|m| m.interface.clone()).collect();
+    pub(crate) fn start_health_probes(
+        &self,
+        active_idx: Option<usize>,
+    ) -> JoinHandle<Vec<HealthProbeOutcome>> {
+        let mut interfaces: Vec<_> = self
+            .metrics
+            .iter()
+            .map(|m| m.interface.clone())
+            .enumerate()
+            .collect();
+        // Результаты поступят вместе. Проверяем активный канал последним,
+        // чтобы его оценка не устаревала за время ожидания резервов.
+        interfaces.sort_by_key(|(index, _)| Some(*index) == active_idx);
         let targets = self.config.health_targets.clone();
         let count = self.config.health_probe_count;
         let timeout = self.config.health_timeout;
-        // One subprocess at a time, off the active-channel failover loop.
         tokio::spawn(async move {
             let mut outcomes = Vec::new();
-            for interface in interfaces {
+            for (vpn_index, interface) in interfaces {
                 let mut results = Vec::new();
                 for target in &targets {
                     let result = icmp_probe(&interface, target, count, timeout).await;
                     results.push((Instant::now(), result));
                 }
-                outcomes.push(HealthProbeOutcome { results });
+                outcomes.push(HealthProbeOutcome { vpn_index, results });
             }
             outcomes
         })
@@ -982,7 +1008,9 @@ impl Monitor {
         let history_size = self.config.history_size;
         let sc = self.scoring_config.clone();
 
-        for (index, (vpn, outcome)) in self.metrics.iter_mut().zip(outcomes).enumerate() {
+        for outcome in outcomes {
+            let index = outcome.vpn_index;
+            let vpn = &mut self.metrics[index];
             let completed_at = outcome.results.last().map(|(at, _)| *at);
             let mut failed_targets = 0;
             for (target, (timestamp, result)) in targets.iter().zip(outcome.results) {
@@ -1007,7 +1035,7 @@ impl Monitor {
                         }
                     }
                     Err(e) => {
-                        debug!(vpn = %vpn.name, interface = %vpn.interface, target = target, error = %e, "health probe error");
+                        debug!(vpn = %vpn.name, interface = %vpn.interface, target = target, error = %format!("{e:#}"), "health probe error");
                         failed_targets += 1;
                         vpn.add_health_sample(
                             HealthSample {
@@ -1075,17 +1103,21 @@ impl Monitor {
             .collect::<Vec<_>>()
             .join(", ");
         debug!(scores = %summary, "score upstream-ов за цикл мониторинга");
+        // Пока нет подтверждённого VPN, выходом управляет только восстановление.
+        active_idx?;
         tracing::info_span!("selector", source = "health_score")
             .in_scope(|| self.selector.evaluate(&scores))
     }
 
-    pub(crate) fn start_https_probes(&self) -> JoinHandle<Vec<HttpsProbeOutcome>> {
+    pub(crate) fn start_https_probes(&self, ready: &[bool]) -> JoinHandle<Vec<HttpsProbeOutcome>> {
+        const MAX_PARALLEL: usize = 16;
         let targets = self.config.https_targets.clone();
         let timeout = self.config.https_timeout;
         let requests = self
             .metrics
             .iter()
             .enumerate()
+            .filter(|(index, _)| ready[*index])
             .flat_map(|(vpn_index, vpn)| {
                 targets
                     .iter()
@@ -1096,20 +1128,26 @@ impl Monitor {
 
         tokio::spawn(async move {
             let mut probes = JoinSet::new();
-            for (vpn_index, interface, target) in requests {
-                probes.spawn(async move {
-                    let result = https_probe(&interface, &target, timeout).await;
-                    HttpsProbeOutcome {
-                        vpn_index,
-                        target,
-                        result,
-                    }
-                });
-            }
-            let mut results = Vec::new();
-            while let Some(result) = probes.join_next().await {
-                if let Ok(outcome) = result {
-                    results.push(outcome);
+            let mut results = Vec::with_capacity(requests.len());
+            let mut requests = requests.into_iter();
+            loop {
+                for (vpn_index, interface, target) in
+                    requests.by_ref().take(MAX_PARALLEL - probes.len())
+                {
+                    probes.spawn(async move {
+                        let result = https_probe(&interface, &target, timeout).await;
+                        HttpsProbeOutcome {
+                            vpn_index,
+                            target,
+                            timestamp: Instant::now(),
+                            result,
+                        }
+                    });
+                }
+                match probes.join_next().await {
+                    Some(Ok(outcome)) => results.push(outcome),
+                    Some(Err(error)) => warn!(%error, "задача HTTPS-пробы завершилась с ошибкой"),
+                    None => break,
                 }
             }
             results
@@ -1119,8 +1157,10 @@ impl Monitor {
     pub(crate) fn apply_https_probes(&mut self, outcomes: Vec<HttpsProbeOutcome>) {
         let history_size = self.config.history_size;
         let mut failed = vec![0; self.metrics.len()];
+        let mut completed = vec![0; self.metrics.len()];
         for outcome in outcomes {
             let vpn = &mut self.metrics[outcome.vpn_index];
+            completed[outcome.vpn_index] += 1;
             match outcome.result {
                 Ok(result) => {
                     if !result.success {
@@ -1129,7 +1169,7 @@ impl Monitor {
                     }
                     vpn.add_https_sample(
                         HttpsSample {
-                            timestamp: Instant::now(),
+                            timestamp: outcome.timestamp,
                             success: result.success,
                         },
                         history_size,
@@ -1137,10 +1177,10 @@ impl Monitor {
                 }
                 Err(e) => {
                     failed[outcome.vpn_index] += 1;
-                    debug!(vpn = %vpn.name, interface = %vpn.interface, target = outcome.target, error = %e, "https probe error");
+                    debug!(vpn = %vpn.name, interface = %vpn.interface, target = outcome.target, error = %format!("{e:#}"), "https probe error");
                     vpn.add_https_sample(
                         HttpsSample {
-                            timestamp: Instant::now(),
+                            timestamp: outcome.timestamp,
                             success: false,
                         },
                         history_size,
@@ -1148,10 +1188,14 @@ impl Monitor {
                 }
             }
         }
-        for (vpn, failed) in self.metrics.iter_mut().zip(failed) {
+        for ((vpn, failed), completed) in self.metrics.iter_mut().zip(failed).zip(completed) {
+            // Пропуск проб на ещё не поднятом интерфейсе не означает восстановление.
+            if completed != self.config.https_targets.len() {
+                continue;
+            }
             if vpn.last_https_failed != Some(failed) {
                 if failed > 0 {
-                    warn!(event = "https_probe_failed", vpn = %vpn.name, failed_targets = failed, total_targets = self.config.https_targets.len(), "HTTPS-пробы upstream не проходят");
+                    warn!(event = "https_probe_failed", vpn = %vpn.name, failed_targets = failed, total_targets = completed, "есть неуспешные HTTPS-пробы");
                 } else if vpn.last_https_failed.is_some() {
                     info!(event = "https_probe_restored", vpn = %vpn.name, "HTTPS-доступ через upstream восстановлен");
                 }
@@ -1343,6 +1387,31 @@ mod tests {
         assert_eq!(monitor.snapshot(None)[0].name, "primary-awg");
         assert!(!monitor.config.quality_enabled); // speed_test already downloads
         assert!(monitor.snapshot(None)[0].score.is_none()); // selector disabled
+    }
+
+    #[test]
+    fn skipped_https_probes_do_not_restore_access_or_refresh_old_samples() {
+        let config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        let mut monitor = Monitor::new(&config);
+        monitor.config.https_targets = vec!["https://test.invalid".into()];
+        let sample = |timestamp, success| HttpsProbeOutcome {
+            vpn_index: 0,
+            timestamp,
+            target: "https://test.invalid".into(),
+            result: Ok(HttpsResult {
+                success,
+                error: None,
+            }),
+        };
+        let old = Instant::now() - Duration::from_secs(301);
+        monitor.apply_https_probes(vec![sample(old, false)]);
+        monitor.apply_https_probes(Vec::new());
+        assert_eq!(monitor.metrics[0].last_https_failed, Some(1));
+        assert_eq!(monitor.metrics[1].last_https_failed, None);
+        assert_eq!(https_ratio(&monitor.metrics[0]), None);
+        monitor.apply_https_probes(vec![sample(Instant::now(), true)]);
+        assert_eq!(monitor.metrics[0].last_https_failed, Some(0));
+        assert_eq!(https_ratio(&monitor.metrics[0]), Some(1.0));
     }
 
     #[test]
