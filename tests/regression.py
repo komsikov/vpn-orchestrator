@@ -26,7 +26,11 @@ if fail.exists() and fail.read_text() in " ".join([name, *args]):
     print("injected command failure", file=sys.stderr)
     sys.exit(1)
 if name == "ip":
+    if args[:2] == ["link", "show"] and (root / ("hang-" + args[2])).exists():
+        (root / "hanging-link").write_text(str(os.getpid()))
+        time.sleep(60)
     if args[:3] == ["link", "show", "wg0"] and (root / "server-down").exists():
+        print('Device "wg0" does not exist.', file=sys.stderr)
         sys.exit(1)
     if args[:2] == ["link", "show"] and (root / (args[2] + "-link-down")).exists():
         print("5: test: <POINTOPOINT,NOARP> mtu 1420 state DOWN")
@@ -36,15 +40,35 @@ if name == "ip":
     if args[:2] == ["link", "show"]:
         print("5: test: <POINTOPOINT,NOARP,UP> mtu 1420 state UNKNOWN")
     elif args[:3] == ["-4", "-o", "addr"]:
-        print("5: wg0 inet 10.8.0.1/24 scope global wg0")
+        if (root / "addresses").exists():
+            print((root / "addresses").read_text())
+        else:
+            print("5: wg0 inet 10.8.0.1/24 scope global wg0")
     elif args == ["-4", "route", "show", "table", "main", "default"]:
         if not (root / "no-default").exists():
             print("default via 192.0.2.1 dev eth0 metric 100")
-    elif args[:2] == ["rule", "show"]:
-        pass
+    elif args[:6] == ["-4", "-o", "-N", "route", "show", "table"]:
+        if (root / ("occupied-" + args[6])).exists() and "proto" not in args:
+            print("default dev wg1 proto 242 scope 253\n10.77.0.0/16 dev eth3 proto 4 scope 253")
+        elif (root / ("stale-" + args[6])).exists():
+            print("default dev wg1 proto 242")
+        elif (root / "absent-tables").exists():
+            print("Error: ipv4: FIB table does not exist.", file=sys.stderr)
+            sys.exit(2)
+    elif args[:2] == ["rule", "show"] and (root / ("existing-" + args[3])).exists():
+        print(" ".join(args[2:]) + (" unreachable" if args[3] == "101" else ""))
+    elif args[:2] == ["rule", "show"] and (root / ("stale-rule-" + args[3])).exists():
+        print(" ".join(args[2:]) + " proto 242")
 elif name in ("wg-quick", "awg-quick"):
     if args[0] == "up":
         (root / "server-down").unlink(missing_ok=True)
+        if (root / "quick-conflict").exists():
+            print("wg0 already exists, hook-token", file=sys.stderr)
+            sys.exit(1)
+elif name in ("wg", "awg") and "latest-handshakes" in args:
+    if (root / "hang-peers").exists():
+        (root / "peers-pid").write_text(str(os.getpid()))
+        time.sleep(60)
 elif name == "ping":
     interface = args[args.index("-I") + 1]
     if "-i" in args and (root / "slow-icmp-probe").exists():
@@ -85,7 +109,9 @@ elif name == "curl":
         if (root / "slow-https-probe").exists():
             time.sleep(4)
         print("403" if (root / "https-forbidden").exists() else "200")
-    sys.exit(28 if (root / "curl-fail").exists() else 0)
+    if (root / "curl-fail").exists():
+        print("curl error for " + args[-1], file=sys.stderr)
+        sys.exit(28)
 elif name == "iptables" and "-A" in args and "MASQUERADE" in args:
     interface = args[args.index("-o") + 1]
     # Сбой строго первой независимой проверки после применения NAT.
@@ -93,8 +119,16 @@ elif name == "iptables" and "-A" in args and "MASQUERADE" in args:
     if failure.exists():
         failure.rename(root / (interface + "-post-ping"))
 elif name == "nft":
-    if "-f" in args:
-        sys.stdin.read()
+    table = root / "nft-table"
+    if args[0] == "list":
+        if not table.exists():
+            print("No such file or directory", file=sys.stderr)
+            sys.exit(1)
+        print(table.read_text())
+    elif args[0] == "delete":
+        table.unlink(missing_ok=True)
+    elif "-f" in args:
+        table.write_text(sys.stdin.read())
 elif name == "xray":
     with (root / "xray-starts").open("a") as log:
         log.write(str(time.time()) + "\n")
@@ -132,7 +166,7 @@ failover_threshold = 1
 enable_ip_forward = false
 [nat]
 masquerade = {nat}
-use_nftables = false
+use_nftables = {nft}
 {extra}
 '''
 
@@ -161,9 +195,11 @@ class LifecycleTests(unittest.TestCase):
         self.log.close()
         self.temp.cleanup()
 
-    def start(self, *, nat=False, extra="", server="", disabled="", threshold=1):
+    def start(self, *, nat=False, nft=False, extra="", server="", disabled="", threshold=1):
         config = self.root / "config.toml"
-        config.write_text(CONFIG.format(nat=str(nat).lower(), extra=extra, server=server, threshold=threshold).replace("[routing]", disabled + "\n[routing]"))
+        config.write_text(CONFIG.format(
+            nat=str(nat).lower(), nft=str(nft).lower(), extra=extra, server=server, threshold=threshold
+        ).replace("[routing]", disabled + "\n[routing]"))
         self.process = subprocess.Popen([str(BINARY), "-c", str(config)], env=self.env, stdout=self.log, stderr=self.log)
 
     def commands(self):
@@ -181,7 +217,7 @@ class LifecycleTests(unittest.TestCase):
         self.fail((self.root / "output").read_text())
 
     def selected(self, interface):
-        return ["ip", "route", "replace", "default", "dev", interface, "table", "100"] in self.commands()
+        return ["ip", "route", "replace", "default", "dev", interface, "table", "100", "proto", "242"] in self.commands()
 
     def start_xray(self, *, failing=True, file_log=False):
         if failing:
@@ -288,7 +324,7 @@ class LifecycleTests(unittest.TestCase):
         self.wait_for(lambda: 'event="vpn_switch_verified"' in log.read_text()
                       or "interface=wg2 selected=true state=HEALTHY" in log.read_text())
         self.assertNotIn("vpn_switch_requested", log.read_text())
-        self.assertEqual(self.commands().count(["ip", "route", "replace", "default", "dev", "wg1", "table", "100"]), 1)
+        self.assertEqual(self.commands().count(["ip", "route", "replace", "default", "dev", "wg1", "table", "100", "proto", "242"]), 1)
 
     def test_running_xray_drains_output_and_stops_with_service(self):
         (self.root / "xray-stderr").write_bytes(b"x" * (256 * 1024))
@@ -357,7 +393,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn('from="primary" to="backup" action="switch" verification="post_activation_ping"', output)
         self.assertIn('status=exit status: 1', output)
         self.assertFalse(any(c[0] in ("nft", "iptables") for c in self.commands()))
-        self.assertIn(["ip", "rule", "add", "priority", "98", "oif", "wg2", "table", "102"], self.commands())
+        self.assertIn(["ip", "rule", "add", "priority", "98", "oif", "wg2", "table", "102", "protocol", "242"], self.commands())
         self.assertFalse(any(c[0].endswith("quick") for c in self.commands()))
 
     def test_only_working_upstream_reverified_after_threshold(self):
@@ -392,7 +428,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn('event="vpn_activated" upstream=backup', output)
         self.assertIn('from="primary" to="third" action="switch" verification="post_activation_ping"', output)
         self.assertNotIn("direct_fallback_enabled", output)
-        routes = [c[5] for c in self.commands() if c[:5] == ["ip", "route", "replace", "default", "dev"] and c[-1] == "100"]
+        routes = [c[5] for c in self.commands() if c[:5] == ["ip", "route", "replace", "default", "dev"] and c[-4:] == ["table", "100", "proto", "242"]]
         nat = [c[c.index("-o") + 1] for c in self.commands() if c[0] == "iptables" and "-A" in c and "MASQUERADE" in c]
         self.assertEqual(routes, ["wg1", "wg2", "wg1", "wg3"])
         self.assertEqual(nat, routes)
@@ -430,7 +466,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.process.wait(timeout=5), 0)
         self.assertNotIn("vpn_failover_completed", log.read_text())
         self.assertNotIn('event="vpn_activated" upstream=backup', log.read_text())
-        self.assertIn(["ip", "route", "flush", "table", "100"], self.commands())
+        self.assertIn(["ip", "route", "flush", "table", "100", "proto", "242"], self.commands())
         self.assertTrue(any(c[0] == "iptables" and "-D" in c and "MASQUERADE" in c and "wg2" in c for c in self.commands()))
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
@@ -448,7 +484,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn("восстановление NAT/маршрута также не удалось", output)
         self.assertIn("injected command failure", output)
         self.assertNotIn("vpn_failover_completed", output)
-        self.assertIn(["ip", "route", "flush", "table", "100"], self.commands())
+        self.assertIn(["ip", "route", "flush", "table", "100", "proto", "242"], self.commands())
 
     def test_cold_start_waits_for_recovery(self):
         for name in ("wg1", "wg2"):
@@ -456,14 +492,14 @@ class LifecycleTests(unittest.TestCase):
         self.start()
         self.wait_for(lambda: "direct_fallback_enabled" in (self.root / "output").read_text())
         self.assertIsNone(self.process.poll())
-        self.assertIn(["ip", "rule", "add", "priority", "101", "from", "10.8.0.0/24", "type", "unreachable"], self.commands())
+        self.assertIn(["ip", "rule", "add", "priority", "101", "from", "10.8.0.0/24", "type", "unreachable", "protocol", "242"], self.commands())
         (self.root / "wg2-down").unlink()
         self.wait_for(lambda: self.selected("wg2"))
 
     def test_failed_selector_verification_keeps_previous_exit(self):
         (self.root / "wg2-after-nat").write_text("fail")
         self.start(nat=True, extra='[speed_test]\nenabled=true\ninterval=60\ntimeout=1\nmin_mbps=5.0\n[monitoring.selector]\nminimum_hold_secs=0\ncooldown_secs=0\nconsecutive_wins=1')
-        route = ["ip", "route", "replace", "default", "dev", "wg1", "table", "100"]
+        route = ["ip", "route", "replace", "default", "dev", "wg1", "table", "100", "proto", "242"]
         self.wait_for(lambda: self.commands().count(route) == 2)
         output = (self.root / "output").read_text()
         self.assertIn('event="vpn_verification_failed" upstream="backup"', output)
@@ -589,7 +625,7 @@ class LifecycleTests(unittest.TestCase):
         self.process.terminate()
         self.assertEqual(self.process.wait(timeout=5), 0)
         self.assertIn(["awg-quick", "down", str(self.root / "wg0.conf")], self.commands())
-        self.assertIn(["ip", "route", "flush", "table", "100"], self.commands())
+        self.assertIn(["ip", "route", "flush", "table", "100", "proto", "242"], self.commands())
         self.assertIn("injected command failure", (self.root / "output").read_text())
 
     def test_nat_failure_rolls_route_back(self):
@@ -598,7 +634,7 @@ class LifecycleTests(unittest.TestCase):
         (self.root / "fail-command").write_text("iptables -A FORWARD -i wg0 -o wg2")
         (self.root / "wg1-down").touch()
         self.wait_for(lambda: "не удалось активировать upstream" in (self.root / "output").read_text())
-        routes = [c for c in self.commands() if c[:4] == ["ip", "route", "replace", "default"] and c[-1] == "100"]
+        routes = [c for c in self.commands() if c[:4] == ["ip", "route", "replace", "default"] and c[-4:] == ["table", "100", "proto", "242"]]
         self.assertEqual([c[5] for c in routes if "via" not in c][-3:], ["wg1", "wg2", "wg1"])
 
     def test_failed_rollback_blocks_routes_and_recovers(self):
@@ -607,7 +643,7 @@ class LifecycleTests(unittest.TestCase):
         (self.root / "fail-command").write_text("iptables -A")
         (self.root / "wg1-down").touch()
         self.wait_for(lambda: "восстановление NAT/маршрута также не удалось" in (self.root / "output").read_text())
-        self.assertIn(["ip", "route", "flush", "table", "100"], self.commands())
+        self.assertIn(["ip", "route", "flush", "table", "100", "proto", "242"], self.commands())
         (self.root / "fail-command").unlink()
         self.wait_for(lambda: (self.root / "output").read_text().count("активный upstream") >= 2)
 
@@ -636,7 +672,7 @@ class LifecycleTests(unittest.TestCase):
             (self.root / (name + "-down")).touch()
         self.start(nat=True)
         self.wait_for(lambda: "direct_fallback_enabled" in (self.root / "output").read_text())
-        self.assertIn(["ip", "route", "replace", "default", "via", "192.0.2.1", "onlink", "dev", "eth0", "table", "100"], self.commands())
+        self.assertIn(["ip", "route", "replace", "default", "via", "192.0.2.1", "onlink", "dev", "eth0", "table", "100", "proto", "242"], self.commands())
         self.assertTrue(any(c[0] == "iptables" and "eth0" in c and "MASQUERADE" in c for c in self.commands()))
         self.assertIn("vpn_unavailable", (self.root / "output").read_text())
         (self.root / "wg2-after-nat").write_text("fail")
@@ -648,6 +684,18 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn('verification="post_activation_ping"', (self.root / "output").read_text())
         self.assertTrue(self.selected("wg2"))
         self.assertTrue(any(c[0] == "iptables" and "eth0" in c and "-D" in c for c in self.commands()))
+
+    def test_lost_vpn_without_main_route_removes_obsolete_nat(self):
+        (self.root / "no-default").touch()
+        (self.root / "wg2-down").touch()
+        self.start(nat=True)
+        self.wait_for(lambda: 'event="vpn_activated"' in (self.root / "output").read_text())
+        (self.root / "wg1-down").touch()
+        self.wait_for(lambda: "direct_fallback_failed" in (self.root / "output").read_text())
+        actions = [c for c in self.commands() if c[0] == "iptables" and "MASQUERADE" in c]
+        self.assertIn("-A", actions[-2])
+        self.assertIn("-D", actions[-1])
+        self.assertIn("wg1", actions[-1])
 
     def test_no_default_route_is_reported_and_retried(self):
         for name in ("wg1", "wg2"):
@@ -720,6 +768,7 @@ class LifecycleTests(unittest.TestCase):
     def start_slow_recovery(self):
         extra_fake = r'''
 if name == "ip" and args[:3] == ["link", "show", "wg2"] and (root / "backup-missing").exists():
+    print('Device "wg2" does not exist.', file=sys.stderr)
     sys.exit(1)
 if name == "wg-quick" and args[0] == "up":
     import subprocess
@@ -767,7 +816,7 @@ if name == "wg-quick" and args[0] == "down":
         self.process.terminate()
         self.assertNotEqual(self.process.wait(timeout=5), 0)
         self.assertIn("injected command failure", (self.root / "output").read_text())
-        self.assertIn(["ip", "route", "flush", "table", "100"], self.commands())
+        self.assertIn(["ip", "route", "flush", "table", "100", "proto", "242"], self.commands())
 
     def test_nat_cleanup_reports_error_and_continues_routes(self):
         self.start(nat=True)
@@ -776,21 +825,16 @@ if name == "wg-quick" and args[0] == "down":
         self.process.terminate()
         self.assertNotEqual(self.process.wait(timeout=5), 0)
         self.assertIn("ошибка очистки NAT", (self.root / "output").read_text())
-        self.assertIn(["ip", "route", "flush", "table", "100"], self.commands())
+        self.assertIn(["ip", "route", "flush", "table", "100", "proto", "242"], self.commands())
 
     def test_nft_cleanup_error_is_reported(self):
-        original = globals()["CONFIG"]
-        globals()["CONFIG"] = CONFIG.replace("use_nftables = false", "use_nftables = true")
-        try:
-            self.start(nat=True)
-        finally:
-            globals()["CONFIG"] = original
+        self.start(nat=True, nft=True)
         self.wait_for(lambda: "NAT и FORWARD" in (self.root / "output").read_text())
         (self.root / "fail-command").write_text("nft delete")
         self.process.terminate()
         self.assertNotEqual(self.process.wait(timeout=5), 0)
         self.assertIn("ошибка очистки NAT", (self.root / "output").read_text())
-        self.assertIn(["ip", "route", "flush", "table", "100"], self.commands())
+        self.assertIn(["ip", "route", "flush", "table", "100", "proto", "242"], self.commands())
 
     def test_missing_cleanup_rules_are_not_errors(self):
         self.start(nat=True)
@@ -807,6 +851,150 @@ if name == "ip":''', 1)
             (self.root / tool).write_text("#!" + sys.executable + "\n" + fake)
         self.process.terminate()
         self.assertEqual(self.process.wait(timeout=5), 0)
+
+    def test_cold_start_uses_primary_while_backup_is_still_starting(self):
+        (self.root / "hang-wg2").touch()
+        self.start()
+        self.wait_for(lambda: (self.root / "hanging-link").exists())
+        self.wait_for(lambda: self.selected("wg1"), timeout=3)
+        self.wait_for(lambda: sum(c[:3] == ["ping", "-I", "wg1"] for c in self.commands()) >= 2, timeout=3)
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+
+    def test_signal_while_waiting_for_initial_primary_stops_children(self):
+        (self.root / "hang-wg1").touch()
+        self.start()
+        marker = self.root / "hanging-link"
+        self.wait_for(lambda: marker.exists() and marker.read_text().isdigit())
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assertFalse(self.selected("wg2"))
+        self.assertTrue(any(c[:5] == ["ip", "rule", "del", "priority", "100"] for c in self.commands()))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(marker.read_text()), 0)
+
+    def test_ip_error_does_not_trigger_interface_creation(self):
+        (self.root / "fail-command").write_text("ip link show wg0")
+        self.start(server=f'config_path="{self.root}/wg0.conf"')
+        self.assertNotEqual(self.process.wait(timeout=5), 0)
+        self.assertIn("injected command failure", (self.root / "output").read_text())
+        self.assertFalse(any(c[0].endswith("quick") for c in self.commands()))
+
+    def test_failed_quick_does_not_remove_foreign_interface_or_log_hooks(self):
+        (self.root / "server-down").touch()
+        (self.root / "quick-conflict").touch()
+        self.start(server=f'config_path="{self.root}/wg0.conf"')
+        self.assertNotEqual(self.process.wait(timeout=5), 0)
+        output = (self.root / "output").read_text()
+        self.assertIn("already exists", output)
+        self.assertNotIn("hook-token", output)
+        self.assertFalse(any(c[:2] == ["wg-quick", "down"] for c in self.commands()))
+
+    def test_peer_command_error_is_reported(self):
+        (self.root / "fail-command").write_text("wg show wg0 latest-handshakes")
+        self.start()
+        self.wait_for(lambda: "не удалось получить список пиров" in (self.root / "output").read_text())
+        self.assertNotIn("состояние серверного WireGuard", (self.root / "output").read_text())
+
+    def test_hanging_peer_command_is_stopped_with_service(self):
+        (self.root / "hang-peers").touch()
+        self.start()
+        marker = self.root / "peers-pid"
+        self.wait_for(lambda: marker.exists() and marker.read_text().isdigit())
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(marker.read_text()), 0)
+
+    def test_toml_parse_error_hides_values(self):
+        self.start(extra='[speed_test]\nenabled="fake-secret"')
+        self.assertNotEqual(self.process.wait(timeout=5), 0)
+        output = (self.root / "output").read_text()
+        self.assertIn("строка", output)
+        self.assertNotIn("fake-secret", output)
+        self.assertEqual(self.commands(), [])
+
+    def test_curl_diagnostics_hide_credentials_and_signed_paths(self):
+        url = "https://user:fake-password@test.invalid/private-token?key=fake-token"
+        (self.root / "curl-fail").touch()
+        self.start(extra=f'[speed_test]\nenabled=true\nurl="{url}"\n[monitoring]\nenabled=true\nhealth_probe_count=1\nhttps_targets=["{url}"]\n[logging]\nlevel="debug"')
+        log = self.root / "output"
+        self.wait_for(lambda: "https probe failed" in log.read_text() and "speed test failed" in log.read_text())
+        output = log.read_text()
+        self.assertIn("test.invalid", output)
+        for secret in ("fake-password", "private-token", "fake-token"):
+            self.assertNotIn(secret, output)
+        self.assertTrue(all("--globoff" in c for c in self.commands() if c[0] == "curl"))
+
+    def test_existing_rules_and_unrelated_iptables_entries_survive(self):
+        for priority in ("98", "99", "100", "101"):
+            (self.root / ("existing-" + priority)).touch()
+        self.start(nat=True)
+        self.wait_for(lambda: "NAT и FORWARD" in (self.root / "output").read_text())
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        commands = self.commands()
+        self.assertFalse(any(c[:3] == ["ip", "rule", "del"] for c in commands))
+        rules = [c for c in commands if c[0] == "iptables"]
+        self.assertTrue(rules)
+        self.assertTrue(all("--comment" in c and "vpn-orchestrator" in c for c in rules))
+        for c in commands:
+            if c[:2] == ["ip", "route"]:
+                self.assertEqual(c[-2:], ["proto", "242"])
+
+    def test_partial_policy_failure_removes_only_successful_adds(self):
+        (self.root / "fail-command").write_text("ip rule add priority 101")
+        self.start()
+        self.assertNotEqual(self.process.wait(timeout=5), 0)
+        removed = [c[4] for c in self.commands() if c[:3] == ["ip", "rule", "del"]]
+        self.assertEqual(removed, ["99"])
+
+    def test_occupied_probe_table_stops_before_network_changes(self):
+        (self.root / "occupied-102").touch()
+        (self.root / "server-down").touch()
+        self.start(server=f'config_path="{self.root}/wg0.conf"')
+        self.assertNotEqual(self.process.wait(timeout=5), 0)
+        self.assertIn("102", (self.root / "output").read_text())
+        self.assertFalse(any(c[0] != "ip" or "show" not in c for c in self.commands()))
+
+    def test_restart_reclaims_only_tagged_routes(self):
+        (self.root / "stale-100").touch()
+        (self.root / "stale-rule-100").touch()
+        (self.root / "absent-tables").touch()
+        self.start()
+        self.wait_for(lambda: self.selected("wg1"))
+        self.assertIn(["ip", "route", "flush", "table", "100", "proto", "242"], self.commands())
+
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assertIn(["ip", "rule", "del", "priority", "100", "from", "10.8.0.0/24", "table", "100", "protocol", "242"], self.commands())
+
+    def test_server_address_selected_by_subnet(self):
+        (self.root / "addresses").write_text("5: wg0 inet 192.0.2.1/24\n5: wg0 inet 10.8.0.2/32")
+        self.start()
+        self.wait_for(lambda: self.selected("wg1"))
+        self.assertIn(["ip", "rule", "add", "priority", "99", "from", "10.8.0.2", "lookup", "main", "protocol", "242"], self.commands())
+
+    def test_foreign_nft_table_is_preserved(self):
+        table = self.root / "nft-table"
+        table.write_text("table ip vpn_orchestrator_nat { chain custom {} }")
+        self.start(nat=True, nft=True)
+        self.assertNotEqual(self.process.wait(timeout=5), 0)
+        self.assertIn("vpn_orchestrator_nat", (self.root / "output").read_text())
+        self.assertIn("custom", table.read_text())
+        self.assertFalse(any(c[:2] in (["nft", "delete"], ["nft", "-f"]) for c in self.commands()))
+
+    def test_nft_switch_is_one_transaction(self):
+        self.start(nat=True, nft=True)
+        table = self.root / "nft-table"
+        self.wait_for(lambda: table.exists() and "wg1" in table.read_text())
+        (self.root / "wg1-down").touch()
+        self.wait_for(lambda: table.exists() and "wg2" in table.read_text())
+        self.assertIn("delete table ip vpn_orchestrator_nat", table.read_text())
+        self.assertFalse(any(c[:2] == ["nft", "delete"] for c in self.commands()))
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assertFalse(table.exists())
 
     def test_zero_cli_interval_is_rejected(self):
         result = subprocess.run([str(BINARY), "--monitor-interval", "0"], env=self.env, capture_output=True)

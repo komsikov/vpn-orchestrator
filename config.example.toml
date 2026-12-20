@@ -6,6 +6,7 @@
 # Серверный VPN-интерфейс (принимает клиентов)
 interface = "wg0"
 # type = "wireguard"          # wireguard (по умолчанию) или amneziawg
+# Адрес IPv4-сети без битов хоста. Префикс /0 запрещён.
 subnet = "10.42.42.0/24"
 listen_port = 51820
 # Если серверный интерфейс уже поднят внешним инструментом (wg-easy, wg-quick и т.д.) —
@@ -68,12 +69,14 @@ failover_threshold = 3
 [routing]
 enable_ip_forward = true
 route_table = 100
-# Таблицы 100–102 зарезервированы для клиентов и проб двух включённых upstream.
+# Таблицы 100–102 нужны для клиентов и проб двух включённых upstream.
+# Выберите диапазон без сторонних маршрутов. Сервис использует proto 242.
 # Дополнительные маршруты внутри клиентской таблицы (источники: server.subnet)
 extra_prefixes = []
 
 [nat]
 masquerade = true
+# nftables требует поддержки комментария таблицы, iptables — модуля comment.
 use_nftables = true
 
 # === Замер скорости upstream-ов ===

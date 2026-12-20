@@ -11,7 +11,7 @@ use tokio::process::Command;
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
-use crate::config::Config;
+use crate::config::{probe_host, Config};
 use crate::util::command_output_with_timeout;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -291,8 +291,8 @@ impl VpnMetrics {
         Self {
             interface: interface.to_string(),
             name: name.to_string(),
-            health_samples: VecDeque::with_capacity(history_size),
-            https_samples: VecDeque::with_capacity(history_size),
+            health_samples: VecDeque::with_capacity(history_size.min(1024)),
+            https_samples: VecDeque::with_capacity(history_size.min(1024)),
             ewma_rtt: None,
             ewma_loss: None,
             ewma_jitter: None,
@@ -552,6 +552,7 @@ pub(crate) async fn https_probe(
     let output = command_output_with_timeout(
         Command::new("curl").args([
             "--disable",
+            "--globoff",
             "--ipv4",
             "--noproxy",
             "*",
@@ -580,16 +581,30 @@ pub(crate) async fn https_probe(
     let success =
         output.status.success() && status_code.is_some_and(|code| (200..500).contains(&code));
     let error = (!success).then(|| {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if !stderr.is_empty() {
-            stderr
-        } else if let Some(code) = status_code {
-            format!("HTTP {code}")
+        if output.status.success() {
+            status_code.map_or_else(
+                || "некорректный HTTP-код".into(),
+                |code| format!("HTTP {code}"),
+            )
         } else {
-            format!("curl завершился с exit status: {}", output.status)
+            curl_failure(output.status)
         }
     });
     Ok(HttpsResult { success, error })
+}
+
+// stderr curl может содержать URL с паролем, токеном или подписанным путём.
+fn curl_failure(status: std::process::ExitStatus) -> String {
+    let reason = match status.code() {
+        Some(6) => "ошибка DNS",
+        Some(7) => "не удалось установить соединение",
+        Some(22) => "ошибка HTTP",
+        Some(28) => "таймаут",
+        Some(35 | 60) => "ошибка TLS",
+        Some(45) => "ошибка привязки интерфейса",
+        _ => "ошибка запроса",
+    };
+    format!("curl завершился с {status}, {reason}")
 }
 
 pub(crate) async fn quality_probe(
@@ -601,6 +616,7 @@ pub(crate) async fn quality_probe(
     let output = command_output_with_timeout(
         Command::new("curl").args([
             "--disable",
+            "--globoff",
             "--ipv4",
             "--noproxy",
             "*",
@@ -611,7 +627,7 @@ pub(crate) async fn quality_probe(
             "-o",
             "/dev/null",
             "-w",
-            "%{http_code}\n%{size_download}\n%{speed_download}\n%{content_type}\n%{remote_ip}\n%{time_namelookup}\n%{time_connect}\n%{time_appconnect}\n%{time_starttransfer}\n%{time_total}\n%{url_effective}",
+            "%{http_code}\n%{size_download}\n%{speed_download}\n%{content_type}\n%{remote_ip}\n%{time_namelookup}\n%{time_connect}\n%{time_appconnect}\n%{time_starttransfer}\n%{time_total}",
             "--max-time",
             &timeout_str,
             url,
@@ -624,18 +640,13 @@ pub(crate) async fn quality_probe(
     let summary = String::from_utf8_lossy(&output.stdout);
     let fields: Vec<_> = summary.lines().collect();
     let field = |index| fields.get(index).copied().unwrap_or("");
-    info!(interface, url, measurement = "single_connection_download",
+    info!(interface, host = probe_host(url), measurement = "single_connection_download",
         http_code = field(0), bytes = field(1), bytes_per_sec = field(2),
         content_type = field(3), remote_ip = field(4), dns_secs = field(5),
         connect_secs = field(6), tls_secs = field(7), first_byte_secs = field(8),
-        total_secs = field(9), effective_url = field(10), exit_status = %output.status,
+        total_secs = field(9), exit_status = %output.status,
         "download probe diagnostics");
-    anyhow::ensure!(
-        output.status.success(),
-        "curl завершился с {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    anyhow::ensure!(output.status.success(), curl_failure(output.status));
     parse_quality_output(&summary)
 }
 
@@ -690,6 +701,10 @@ impl Selector {
     pub(crate) fn clear_active(&mut self) {
         self.active = None;
         self.active_since = None;
+        self.reset_candidate();
+    }
+
+    fn reset_candidate(&mut self) {
         self.candidate = None;
         self.candidate_wins = 0;
     }
@@ -702,8 +717,7 @@ impl Selector {
             self.active = Some(idx);
             self.active_since = Some(Instant::now());
         }
-        self.candidate = None;
-        self.candidate_wins = 0;
+        self.reset_candidate();
     }
 
     pub(crate) fn evaluate(
@@ -719,6 +733,7 @@ impl Selector {
             return None;
         }
         if scores.is_empty() {
+            self.reset_candidate();
             debug!(
                 event = "selector_blocked",
                 reason = "no_measurements",
@@ -744,40 +759,41 @@ impl Selector {
             return None;
         }
 
-        let active_idx = self.active.unwrap();
-        let active_entry = scores.iter().find(|(i, _, _, _)| *i == active_idx);
+        let active_idx = self.active?;
+        let Some(&(_, active_name, active_score, state)) =
+            scores.iter().find(|(i, _, _, _)| *i == active_idx)
+        else {
+            self.reset_candidate();
+            return None;
+        };
 
-        if let Some((_, name, score, state)) = active_entry {
-            if *state == VpnState::Unhealthy {
-                if let Some(&(best_i, best_name, best_score, _)) = scores
-                    .iter()
-                    .filter(|(i, _, _, s)| *i != active_idx && *s != VpnState::Unhealthy)
-                    .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
-                {
-                    let decision = SwitchDecision {
-                        from: active_idx,
-                        to: best_i,
-                        from_name: name.to_string(),
-                        to_name: best_name.to_string(),
-                        from_score: *score,
-                        to_score: best_score,
-                        reason: SwitchReason::EmergencyFailover,
-                    };
-                    return Some(decision);
-                } else {
-                    info!(
-                        event = "selector_blocked",
-                        reason = "no_healthy_candidates",
-                        current = name,
-                        "selector: нет здоровых кандидатов для failover"
-                    );
-                    return None;
-                }
+        if state == VpnState::Unhealthy {
+            self.reset_candidate();
+            if let Some(&(best_i, best_name, best_score, _)) = scores
+                .iter()
+                .filter(|(i, _, _, s)| *i != active_idx && *s != VpnState::Unhealthy)
+                .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+            {
+                let decision = SwitchDecision {
+                    from: active_idx,
+                    to: best_i,
+                    from_name: active_name.to_string(),
+                    to_name: best_name.to_string(),
+                    from_score: active_score,
+                    to_score: best_score,
+                    reason: SwitchReason::EmergencyFailover,
+                };
+                return Some(decision);
+            } else {
+                info!(
+                    event = "selector_blocked",
+                    reason = "no_healthy_candidates",
+                    current = active_name,
+                    "selector: нет здоровых кандидатов для failover"
+                );
+                return None;
             }
         }
-
-        let active_score = active_entry.map(|(_, _, s, _)| *s).unwrap_or(0.0);
-        let active_name = active_entry.map(|(_, n, _, _)| *n).unwrap_or("?");
 
         if let Some(last) = self.last_switch {
             let elapsed = last.elapsed().as_secs();
@@ -819,13 +835,12 @@ impl Selector {
                 current = active_name,
                 "selector: переключение пропущено"
             );
-            self.candidate = None;
-            self.candidate_wins = 0;
+            self.reset_candidate();
             return None;
         };
 
-        let required = active_score * (1.0 + self.config.minimum_advantage);
-        if cand_score < required {
+        let required = active_score + active_score * self.config.minimum_advantage;
+        if cand_score <= active_score || cand_score < required {
             debug!(
                 event = "selector_blocked",
                 reason = "insufficient_advantage",
@@ -837,13 +852,12 @@ impl Selector {
                 minimum_advantage = self.config.minimum_advantage,
                 "selector: переключение пропущено"
             );
-            self.candidate = None;
-            self.candidate_wins = 0;
+            self.reset_candidate();
             return None;
         }
 
         if self.candidate == Some(cand_i) {
-            self.candidate_wins += 1;
+            self.candidate_wins = self.candidate_wins.saturating_add(1);
         } else {
             self.candidate = Some(cand_i);
             self.candidate_wins = 1;
@@ -867,6 +881,8 @@ impl Selector {
                     advantage_pct,
                 },
             };
+            // Даже при отказе preflight следующая попытка требует новой серии побед.
+            self.reset_candidate();
             Some(decision)
         } else {
             info!(
@@ -1194,7 +1210,7 @@ impl Monitor {
                 Ok(result) => {
                     if !result.success {
                         failed[outcome.vpn_index] += 1;
-                        debug!(vpn = %vpn.name, interface = %vpn.interface, target = outcome.target, error = ?result.error, "https probe failed");
+                        debug!(vpn = %vpn.name, interface = %vpn.interface, host = probe_host(&outcome.target), error = ?result.error, "https probe failed");
                     }
                     vpn.add_https_sample(
                         HttpsSample {
@@ -1206,7 +1222,7 @@ impl Monitor {
                 }
                 Err(e) => {
                     failed[outcome.vpn_index] += 1;
-                    debug!(vpn = %vpn.name, interface = %vpn.interface, target = outcome.target, error = %format!("{e:#}"), "https probe error");
+                    debug!(vpn = %vpn.name, interface = %vpn.interface, host = probe_host(&outcome.target), error = %format!("{e:#}"), "https probe error");
                     vpn.add_https_sample(
                         HttpsSample {
                             timestamp: outcome.timestamp,
@@ -1258,13 +1274,22 @@ pub async fn serve_prometheus(shared: SharedMetrics, port: u16) {
         }
     };
     tracing::info!(port, "Prometheus metrics server запущен");
+    let mut connections = JoinSet::new();
     loop {
-        let (mut socket, _) = match listener.accept().await {
+        let accepted = tokio::select! {
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+            result = listener.accept(), if connections.len() < 32 => result,
+        };
+        let (mut socket, _) = match accepted {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(error) => {
+                warn!(%error, "ошибка приёма соединения Prometheus");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
         };
         let shared = shared.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let mut buf = [0u8; 1024];
             if !matches!(tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf)).await, Ok(Ok(n)) if n > 0)
             {
@@ -1272,7 +1297,7 @@ pub async fn serve_prometheus(shared: SharedMetrics, port: u16) {
             }
             let body = format_prometheus(&shared);
             let _ = tokio::time::timeout(Duration::from_secs(5), socket.write_all(format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(), body
             ).as_bytes())).await;
         });
@@ -1676,6 +1701,42 @@ rtt min/avg/max/mdev = 15.2/15.35/15.5/0.150 ms\n";
         let sc = ScoringConfig::default();
         let score = m.compute_score(&sc).unwrap();
         assert!(score < 20.0, "got {score}");
+    }
+
+    #[test]
+    fn selector_requires_fresh_wins_after_a_rejected_decision_or_interruption() {
+        let mut selector = Selector::new(SelectorConfig {
+            enabled: true,
+            minimum_advantage: 0.0,
+            consecutive_wins: 2,
+            minimum_hold_secs: 0,
+            cooldown_secs: 0,
+        });
+        selector.set_active(0);
+        let wins = [
+            (0, "a", 70.0, VpnState::Healthy),
+            (1, "b", 90.0, VpnState::Healthy),
+        ];
+        let tied = [wins[0], (1, "b", 70.0, VpnState::Healthy)];
+        let down = [
+            (0, "a", 0.0, VpnState::Unhealthy),
+            (1, "b", 0.0, VpnState::Unhealthy),
+        ];
+        for interrupted in [&tied[..], &down, &[], &wins[1..]] {
+            assert!(selector.evaluate(&wins).is_none());
+            assert!(selector.evaluate(interrupted).is_none());
+        }
+        assert!(selector.evaluate(&wins).is_none());
+        assert_eq!(selector.evaluate(&wins).unwrap().to, 1);
+        assert!(selector.evaluate(&wins).is_none());
+        assert_eq!(selector.evaluate(&wins).unwrap().to, 1);
+    }
+
+    #[test]
+    fn history_limit_does_not_preallocate_unbounded_memory() {
+        let vpn = VpnMetrics::new("wg1", "test", usize::MAX);
+        assert!(vpn.health_samples.capacity() <= 1024);
+        assert!(vpn.https_samples.capacity() <= 1024);
     }
 
     #[test]

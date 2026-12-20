@@ -26,150 +26,125 @@ impl Default for NatConfig {
     }
 }
 
-/// Управляет NAT (masquerade) и FORWARD правилами.
-///
-/// При смене активного upstream — вызывает [`NatSetup::switch_interface`] для
-/// пересоздания правил на новый интерфейс.
+/// Интерфейс хранится и во время установки, чтобы SIGTERM мог снять
+/// частично применённые правила. Откатом маршрута и NAT управляет UpstreamManager.
 pub struct NatSetup {
     server_interface: String,
-    upstream_interface: String,
+    upstream_interface: Option<String>,
     server_subnet: String,
-    use_nftables: bool,
-    masquerade: bool,
+    config: NatConfig,
 }
 
 impl NatSetup {
-    /// Применяет NAT и FORWARD правила для указанной пары интерфейсов.
-    ///
-    /// Если `masquerade = false` — правила не применяются (no-op).
-    /// Сначала удаляются старые правила, затем применяются новые.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn apply(
-        server_interface: &str,
-        upstream_interface: &str,
-        server_subnet: &str,
-        use_nftables: bool,
-        masquerade: bool,
-    ) -> Result<Self> {
-        let setup = Self {
-            server_interface: server_interface.to_string(),
-            upstream_interface: upstream_interface.to_string(),
-            server_subnet: server_subnet.to_string(),
-            use_nftables,
-            masquerade,
-        };
-
-        if !masquerade {
-            return Ok(setup);
+    pub fn new(server: &str, subnet: String, config: NatConfig) -> Self {
+        Self {
+            server_interface: server.into(),
+            upstream_interface: None,
+            server_subnet: subnet,
+            config,
         }
-
-        setup.remove_rules().await?;
-
-        if let Err(error) = setup.apply_rules().await {
-            if let Err(cleanup) = setup.remove_rules().await {
-                return Err(error.context(format!("очистка NAT также не удалась: {cleanup:#}")));
-            }
-            return Err(error);
-        }
-
-        info!(
-            server_if = %setup.server_interface,
-            upstream_if = %setup.upstream_interface,
-            subnet = %setup.server_subnet,
-            "NAT и FORWARD правила применены"
-        );
-
-        Ok(setup)
     }
 
-    /// Переключает NAT на новый upstream-интерфейс (при failover).
-    pub async fn switch_interface(&mut self, new_upstream: &str) -> Result<()> {
-        if !self.masquerade {
+    pub async fn switch_interface(&mut self, upstream: &str) -> Result<()> {
+        if !self.config.masquerade {
             return Ok(());
         }
-        let previous = self.upstream_interface.clone();
-        self.remove_rules().await?;
-        self.upstream_interface = new_upstream.to_string();
-
-        if let Err(error) = self.apply_rules().await {
-            if let Err(cleanup) = self.remove_rules().await {
-                return Err(error.context(format!("очистка NAT также не удалась: {cleanup:#}")));
-            }
-            self.upstream_interface = previous;
-            if let Err(rollback) = self.apply_rules().await {
-                return Err(
-                    error.context(format!("восстановление NAT также не удалось: {rollback}"))
-                );
-            }
-            return Err(error);
-        }
-
-        info!(upstream = new_upstream, "правила NAT и FORWARD обновлены");
-        Ok(())
-    }
-
-    async fn apply_rules(&self) -> Result<()> {
-        if self.use_nftables {
-            self.apply_nftables().await
+        if self.config.use_nftables {
+            let replace = check_nft_table().await?;
+            let script = nftables_script(
+                &self.server_interface,
+                upstream,
+                &self.server_subnet,
+                replace,
+            );
+            self.upstream_interface = Some(upstream.into());
+            run_nft(&script).await?;
         } else {
-            self.apply_iptables().await
+            if self
+                .upstream_interface
+                .as_deref()
+                .is_some_and(|old| old != upstream)
+            {
+                self.cleanup().await?;
+            }
+            self.upstream_interface = Some(upstream.into());
+            // Убираем только свои остатки после аварийного останова.
+            self.remove_iptables(upstream).await?;
+            for rule in iptables_rules(&self.server_interface, upstream, &self.server_subnet, "-A")
+            {
+                run_iptables(&rule).await?;
+            }
         }
-    }
-
-    async fn apply_nftables(&self) -> Result<()> {
-        let script = nftables_script(
-            &self.server_interface,
-            &self.upstream_interface,
-            &self.server_subnet,
-        );
-        run_nft(&script).await
-    }
-
-    async fn apply_iptables(&self) -> Result<()> {
-        let rules = iptables_rules(
-            &self.server_interface,
-            &self.upstream_interface,
-            &self.server_subnet,
-            "-A",
-        );
-
-        for rule in &rules {
-            run_iptables(rule).await?;
-        }
-
+        info!(server_if = %self.server_interface, upstream_if = upstream, subnet = %self.server_subnet,
+              "NAT и FORWARD правила применены");
         Ok(())
     }
 
-    async fn remove_rules(&self) -> Result<()> {
-        if !self.masquerade {
-            return Ok(());
-        }
-        if self.use_nftables {
-            return nft_delete_table().await;
-        }
+    async fn remove_iptables(&self, upstream: &str) -> Result<()> {
         let mut results = Vec::new();
-        for rule in &iptables_rules(
-            &self.server_interface,
-            &self.upstream_interface,
-            &self.server_subnet,
-            "-D",
-        ) {
-            results.push(run_iptables(rule).await);
+        for rule in iptables_rules(&self.server_interface, upstream, &self.server_subnet, "-D") {
+            results.push(run_iptables(&rule).await);
         }
         crate::util::cleanup_result(results)
     }
 
-    pub async fn cleanup(&self) -> Result<()> {
-        info!("очистка NAT/FORWARD правил");
-        self.remove_rules().await
+    pub async fn cleanup(&mut self) -> Result<()> {
+        let Some(upstream) = &self.upstream_interface else {
+            return Ok(());
+        };
+        if self.config.use_nftables {
+            if check_nft_table().await? {
+                nft_delete_table().await?;
+            }
+        } else {
+            self.remove_iptables(upstream).await?;
+        }
+        self.upstream_interface = None;
+        Ok(())
     }
 }
 
+/// Одного имени таблицы недостаточно для подтверждения владения.
+pub async fn check_nft_table() -> Result<bool> {
+    let output = crate::util::command_output(
+        Command::new("nft").args(["list", "table", "ip", "vpn_orchestrator_nat"]),
+        None,
+    )
+    .await
+    .context("nft list table")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("No such file or directory") {
+            return Ok(false);
+        }
+        anyhow::bail!("nft list table: {}", stderr.trim());
+    }
+    anyhow::ensure!(
+        nft_table_owned(&String::from_utf8_lossy(&output.stdout)),
+        "таблица nft vpn_orchestrator_nat уже существует без метки vpn-orchestrator"
+    );
+    Ok(true)
+}
+
+fn nft_table_owned(table: &str) -> bool {
+    // Комментарий отдельного правила не подтверждает владение всей таблицей.
+    table
+        .split_once('{')
+        .and_then(|(_, body)| body.trim_start().lines().next())
+        .is_some_and(|line| line.trim_end_matches(';').trim() == r#"comment "vpn-orchestrator""#)
+}
+
 /// Генерирует nftables-скрипт для NAT и FORWARD правил.
-fn nftables_script(server: &str, upstream: &str, subnet: &str) -> String {
+fn nftables_script(server: &str, upstream: &str, subnet: &str, replace: bool) -> String {
+    // Удаление прежней таблицы и создание новой входят в одну транзакцию nft.
+    let delete = if replace {
+        "delete table ip vpn_orchestrator_nat\n"
+    } else {
+        ""
+    };
     format!(
-        r#"
-table ip vpn_orchestrator_nat {{
+        r#"{delete}create table ip vpn_orchestrator_nat {{
+    comment "vpn-orchestrator"
     chain forward {{
         type filter hook forward priority 0; policy accept;
         iifname "{server}" oifname "{upstream}" accept
@@ -186,7 +161,7 @@ table ip vpn_orchestrator_nat {{
 
 /// Генерирует список iptables-правил (action: "-A" — добавить, "-D" — удалить).
 fn iptables_rules(server: &str, upstream: &str, subnet: &str, action: &str) -> Vec<Vec<String>> {
-    vec![
+    let mut rules = vec![
         vec![
             action.into(),
             "FORWARD".into(),
@@ -223,7 +198,15 @@ fn iptables_rules(server: &str, upstream: &str, subnet: &str, action: &str) -> V
             "-j".into(),
             "MASQUERADE".into(),
         ],
-    ]
+    ];
+    for rule in &mut rules {
+        let jump = rule.len() - 2;
+        rule.splice(
+            jump..jump,
+            ["-m", "comment", "--comment", "vpn-orchestrator"].map(String::from),
+        );
+    }
+    rules
 }
 
 async fn nft_delete_table() -> Result<()> {
@@ -282,17 +265,33 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_nat_stays_disabled_after_switch_and_cleanup() {
-        let mut nat = NatSetup::apply("wg0", "wg1", "10.8.0.0/24", true, false)
-            .await
-            .unwrap();
+        let mut nat = NatSetup::new(
+            "wg0",
+            "10.8.0.0/24".into(),
+            NatConfig {
+                masquerade: false,
+                use_nftables: true,
+            },
+        );
+        nat.switch_interface("wg1").await.unwrap();
         nat.switch_interface("wg2").await.unwrap();
         nat.cleanup().await.unwrap();
-        assert!(!nat.masquerade);
+        assert!(nat.upstream_interface.is_none());
+    }
+
+    #[test]
+    fn nft_ownership_requires_a_table_comment() {
+        let listing =
+            "table ip vpn_orchestrator_nat {\n  comment \"vpn-orchestrator\"\n chain forward {}\n}";
+        assert!(nft_table_owned(listing));
+        assert!(!nft_table_owned(
+            "table ip vpn_orchestrator_nat {\n chain custom {\n comment \"vpn-orchestrator\"\n}\n}"
+        ));
     }
 
     #[test]
     fn nftables_script_contains_all_rules() {
-        let script = nftables_script("wg0", "wg1", "10.8.0.0/24");
+        let script = nftables_script("wg0", "wg1", "10.8.0.0/24", false);
         assert!(script.contains("vpn_orchestrator_nat"));
         assert!(script.contains(r#"iifname "wg0" oifname "wg1" accept"#));
         assert!(

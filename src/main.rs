@@ -75,22 +75,30 @@ async fn main() -> Result<()> {
         .with_context(|| format!("загрузка конфига {}", cli.config.display()))?;
 
     let _log_guard = init_logging(&config.logging, cli.log_file.as_deref(), cli.quiet)?;
-    // При сигнале во время запуска завершаем текущую инициализацию и затем
-    // выполняем обычную очистку вместо выхода с оставленными интерфейсами.
-    let shutdown = tokio::spawn(shutdown_signal());
+    // Подписываемся до первого изменения сети.
+    let shutdown = shutdown_signal()?;
+    tokio::pin!(shutdown);
+
+    if config.nat.masquerade && config.nat.use_nftables {
+        nat::check_nft_table().await?;
+    }
+    routing::RoutingSetup::check_tables(&config).await?;
 
     let managed_server = !cli.skip_server;
-    let mut server = ServerInterface::new(&config);
+    let server = ServerInterface::new(&config);
 
-    if managed_server {
-        if let Err(error) = server.ensure_interface().await {
-            if let Err(cleanup) = server.teardown().await {
-                return Err(error.context(format!("ошибка очистки: {cleanup:#}")));
+    let ready = tokio::select! {
+        biased;
+        _ = &mut shutdown => return server.teardown().await,
+        result = async {
+            if managed_server {
+                server.ensure_interface().await
+            } else {
+                server.check_interface_up().await
             }
-            return Err(error);
-        }
-    }
-    if let Err(error) = server.check_interface_up().await {
+        } => result,
+    };
+    if let Err(error) = ready {
         if managed_server {
             if let Err(cleanup) = server.teardown().await {
                 return Err(error.context(format!("ошибка очистки сервера: {cleanup:#}")));
@@ -111,21 +119,6 @@ async fn main() -> Result<()> {
             return Err(error);
         }
     };
-    info!(
-        startup_ms = startup_start.elapsed().as_millis(),
-        "сервис запущен"
-    );
-
-    info!(
-        server = %config.server.interface,
-        server_port = config.server.listen_port,
-        subnet = %config.server.subnet,
-        route_table = config.routing.route_table,
-        upstreams_enabled = config.upstream.iter().filter(|u| u.enabled).count(),
-        upstreams_disabled = config.upstream.iter().filter(|u| !u.enabled).count(),
-        "vpn-orchestrator запущен"
-    );
-
     // Мониторинг пиров сервера — в отдельной задаче.
     let monitor_server = ServerInterface::new(&config);
     let server_monitor = tokio::spawn(async move {
@@ -145,19 +138,41 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Failover-цикл работает параллельно с ожиданием сигнала остановки.
+    // Выбор первого выхода прерывается по сигналу так же, как обычный failover.
+    let run = async {
+        upstreams.select_initial().await;
+        info!(
+            startup_ms = startup_start.elapsed().as_millis(),
+            "сервис запущен"
+        );
+
+        info!(
+            server = %config.server.interface,
+            server_port = config.server.listen_port,
+            subnet = %config.server.subnet,
+            route_table = config.routing.route_table,
+            upstreams_enabled = config.upstream.iter().filter(|u| u.enabled).count(),
+            upstreams_disabled = config.upstream.iter().filter(|u| !u.enabled).count(),
+            "vpn-orchestrator запущен"
+        );
+
+        upstreams.monitor_loop().await;
+    };
     tokio::select! {
+        biased;
         _ = shutdown => {
             info!("получен сигнал остановки");
         }
-        _ = upstreams.monitor_loop() => {
+        _ = run => {
             error!("monitor loop завершился неожиданно");
         }
     }
 
     server_monitor.abort();
+    let _ = server_monitor.await;
     if let Some(h) = prometheus {
         h.abort();
+        let _ = h.await;
     }
     info!("остановка vpn-orchestrator");
     let mut cleanup_results = vec![upstreams.shutdown().await];
@@ -180,29 +195,26 @@ async fn main() -> Result<()> {
     result
 }
 
-/// Ожидает SIGINT или SIGTERM для graceful shutdown.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        signal::ctrl_c()
-            .await
-            .expect("не удалось подписаться на SIGINT");
-    };
+#[cfg(unix)]
+fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
+    use signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt()).context("подписка на SIGINT")?;
+    let mut terminate = signal(SignalKind::terminate()).context("подписка на SIGTERM")?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => info!("получен SIGINT"),
+            _ = terminate.recv() => info!("получен SIGTERM"),
+        }
+    })
+}
 
-    #[cfg(unix)]
-    let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("не удалось подписаться на SIGTERM")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => info!("получен SIGINT"),
-        _ = terminate => info!("получен SIGTERM"),
-    }
+#[cfg(not(unix))]
+fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        if let Err(error) = signal::ctrl_c().await {
+            error!(%error, "ошибка подписки на Ctrl+C");
+        }
+    })
 }
 
 /// Инициализирует логирование: stdout или файл, с опциональным отключением.

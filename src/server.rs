@@ -12,10 +12,10 @@ use ipnetwork::IpNetwork;
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio::time;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::config::Config;
-use crate::util::interface_is_up;
+use crate::util::{command_output, interface_is_up, QuickInterface};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
@@ -47,10 +47,8 @@ fn default_listen_port() -> u16 {
 /// что он жив и мониторит пиров.
 pub struct ServerInterface {
     interface: String,
-    config_path: Option<PathBuf>,
-    quick_binary: &'static str,
+    quick: QuickInterface,
     show_binary: &'static str,
-    started: bool,
 }
 
 impl ServerInterface {
@@ -62,28 +60,14 @@ impl ServerInterface {
         };
         Self {
             interface: config.server.interface.clone(),
-            config_path: config.server.config_path.clone(),
-            quick_binary,
+            quick: QuickInterface::new(quick_binary, config.server.config_path.clone()),
             show_binary,
-            started: false,
         }
     }
 
     /// Поднимает интерфейс через `wg-quick` / `awg-quick` (если задан `config_path`).
-    pub async fn ensure_interface(&mut self) -> Result<()> {
-        if interface_is_up(&self.interface).await.is_ok() {
-            return Ok(());
-        }
-        if let Some(path) = &self.config_path {
-            if crate::util::restore_existing_interface(&self.interface).await? {
-                return Ok(());
-            }
-            info!(config = %path.display(), "{} up", self.quick_binary);
-            self.started = true;
-            run_command(self.quick_binary, "up", path).await?;
-            info!(interface = %path.file_stem().and_then(|s| s.to_str()).unwrap_or("wg"), "интерфейс поднят");
-        }
-        Ok(())
+    pub async fn ensure_interface(&self) -> Result<()> {
+        self.quick.ensure(&self.interface).await
     }
 
     /// Проверяет, что интерфейс существует и в состоянии UP.
@@ -99,53 +83,33 @@ impl ServerInterface {
     /// Периодически логирует состояние пиров.
     pub async fn monitor_loop(&self, interval: Duration) {
         let mut ticker = time::interval(interval);
+        ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
             if let Err(e) = self.log_peers().await {
-                warn!(error = %e, "не удалось получить список пиров");
+                warn!(interface = %self.interface, error = %format!("{e:#}"), "не удалось получить список пиров");
             }
         }
     }
 
     async fn log_peers(&self) -> Result<()> {
-        let peers_output = Command::new(self.show_binary)
-            .args(["show", &self.interface, "peers"])
-            .output()
-            .await
-            .context("wg/awg show peers")?;
-
-        if !peers_output.status.success() {
-            return Ok(());
-        }
-
-        let total_peers = String::from_utf8_lossy(&peers_output.stdout)
-            .lines()
-            .filter(|l| !l.is_empty())
-            .count();
-
-        // Считаем активные хэндшейки (last-handshake за последние 3 минуты).
-        let hs_output = Command::new(self.show_binary)
-            .args(["show", &self.interface, "latest-handshakes"])
-            .output()
-            .await
-            .context("wg/awg show latest-handshakes")?;
-
-        let mut active = 0usize;
-        if hs_output.status.success() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            for line in String::from_utf8_lossy(&hs_output.stdout).lines() {
-                if let Some(ts_str) = line.split_whitespace().nth(1) {
-                    if let Ok(ts) = ts_str.parse::<u64>() {
-                        if ts > 0 && now.saturating_sub(ts) < 180 {
-                            active += 1;
-                        }
-                    }
-                }
-            }
-        }
+        // Один снимок включает и пиров без рукопожатия (timestamp = 0).
+        let output = command_output(
+            Command::new(self.show_binary).args(["show", &self.interface, "latest-handshakes"]),
+            None,
+        )
+        .await
+        .context("wg/awg show latest-handshakes")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{} show latest-handshakes: {}",
+            self.show_binary,
+            output.status
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let (total_peers, active) = peer_counts(std::str::from_utf8(&output.stdout)?, now)?;
 
         info!(
             interface = %self.interface,
@@ -158,27 +122,39 @@ impl ServerInterface {
 
     /// Опускает интерфейс через `wg-quick` / `awg-quick` (если был поднят оркестратором).
     pub async fn teardown(&self) -> Result<()> {
-        if !self.started {
-            return Ok(());
-        }
-        if let Some(path) = &self.config_path {
-            info!(config = %path.display(), "{} down", self.quick_binary);
-            run_command(self.quick_binary, "down", path).await?;
-        }
-        Ok(())
+        self.quick.stop(&self.interface).await
     }
 }
 
-async fn run_command(binary: &str, action: &str, config_path: &std::path::Path) -> Result<()> {
-    let output =
-        crate::util::command_output(Command::new(binary).arg(action).arg(config_path), None)
-            .await
-            .with_context(|| format!("{binary} {action} {}", config_path.display()))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        error!(stderr = %stderr, "{binary} ошибка");
-        anyhow::bail!("{binary} {action}: {stderr}");
+fn peer_counts(output: &str, now: u64) -> Result<(usize, usize)> {
+    let mut total = 0;
+    let mut active = 0;
+    for line in output.lines().filter(|l| !l.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let ts = fields
+            .nth(1)
+            .context("нет времени рукопожатия")?
+            .parse::<u64>()
+            .context("некорректное время рукопожатия")?;
+        anyhow::ensure!(fields.next().is_none(), "лишние поля latest-handshakes");
+        total += 1;
+        if ts != 0 && now.checked_sub(ts).is_some_and(|age| age < 180) {
+            active += 1;
+        }
     }
-    Ok(())
+    Ok((total, active))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peers_use_a_single_snapshot_and_ignore_future_handshakes() {
+        let rows = "a 0\nb 820\nc 821\nd 1000\ne 1001\n";
+        assert_eq!(peer_counts(rows, 1000).unwrap(), (5, 2));
+        assert_eq!(peer_counts("", 1000).unwrap(), (0, 0));
+        assert!(peer_counts("missing", 1000).is_err());
+        assert!(peer_counts("peer invalid", 1000).is_err());
+    }
 }

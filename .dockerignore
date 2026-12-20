@@ -1,5 +1,5 @@
-target/
-.git/
-*.md
-.dockerignore
-.gitignore
+# В контекст сборки не должны попадать конфиги, ключи и журналы хоста.
+**
+!Cargo.toml
+!Cargo.lock
+!src/**/*.rs

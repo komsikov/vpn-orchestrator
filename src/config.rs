@@ -110,7 +110,20 @@ impl Config {
     pub fn load(path: &PathBuf) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("не удалось прочитать конфиг {}", path.display()))?;
-        let config: Config = toml::from_str(&raw).context("ошибка разбора TOML-конфига")?;
+        // Display ошибки toml включает исходную строку, в том числе секреты.
+        let config: Config = toml::from_str(&raw).map_err(|error: toml::de::Error| {
+            let offset = error.span().map_or(0, |span| span.start);
+            let before = raw.get(..offset).unwrap_or_default();
+            let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+            let column = before
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .count()
+                + 1;
+            anyhow::anyhow!("ошибка разбора TOML-конфига, строка {line}, столбец {column}")
+        })?;
         config.validate()?;
         Ok(config)
     }
@@ -125,6 +138,18 @@ impl Config {
         anyhow::ensure!(
             self.routing.extra_prefixes.iter().all(|p| p.is_ipv4()),
             "routing.extra_prefixes: поддерживается только IPv4"
+        );
+        anyhow::ensure!(
+            self.server.subnet.prefix() > 0
+                && self.server.subnet.ip() == self.server.subnet.network(),
+            "server.subnet: укажите адрес сети с префиксом больше нуля"
+        );
+        anyhow::ensure!(
+            self.routing
+                .extra_prefixes
+                .iter()
+                .all(|p| p.ip() == p.network()),
+            "routing.extra_prefixes: нужен адрес сети без установленных битов хоста"
         );
         validate_quick_path(self.server.config_path.as_deref(), &self.server.interface)?;
 
@@ -210,6 +235,10 @@ impl Config {
                 m.ewma_alpha.is_finite() && m.ewma_alpha > 0.0 && m.ewma_alpha <= 1.0,
                 "monitoring.ewma_alpha: допустимо 0 < alpha <= 1"
             );
+            anyhow::ensure!(
+                !m.prometheus_enabled || m.prometheus_port > 0,
+                "monitoring.prometheus_port: укажите ненулевой порт"
+            );
             if m.https_enabled {
                 anyhow::ensure!(
                     m.https_interval > 0 && m.https_timeout > 0 && !m.https_targets.is_empty(),
@@ -246,11 +275,13 @@ impl Config {
                 + s.latency_weight
                 + s.loss_weight
                 + s.jitter_weight
-                + s.http_weight;
+                + if m.https_enabled { s.http_weight } else { 0.0 };
             let final_weight = s.fast_weight + s.historical_weight;
             anyhow::ensure!(
                 weight.is_finite()
                     && weight > 0.0
+                    && (weight * 100.0).is_finite()
+                    && (final_weight * 100.0).is_finite()
                     && final_weight.is_finite()
                     && final_weight > 0.0,
                 "monitoring.scoring: суммы весов должны быть положительными конечными числами"
@@ -278,10 +309,23 @@ fn validate_quick_path(path: Option<&std::path::Path>, interface: &str) -> Resul
     Ok(())
 }
 
+/// Для журналов исключаем учётные данные, путь и параметры подписанных URL.
+pub(crate) fn probe_host(url: &str) -> Option<&str> {
+    let authority = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?
+        .split(['/', '?', '#'])
+        .next()?;
+    authority
+        .rsplit('@')
+        .next()
+        .filter(|host| !host.is_empty() && !host.starts_with(':'))
+}
+
 fn validate_url(url: &str) -> Result<()> {
     anyhow::ensure!(
-        url.starts_with("https://") || url.starts_with("http://"),
-        "URL должен начинаться с http:// или https://"
+        probe_host(url).is_some() && !url.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "нужен URL с http:// или https:// и именем хоста без пробелов"
     );
     Ok(())
 }
@@ -293,9 +337,11 @@ pub(crate) fn validate_interface(name: &str, field: &str) -> Result<()> {
     if name.len() > 15 {
         anyhow::bail!("{field}: имя интерфейса не длиннее 15 символов (получено {name})");
     }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    if name.starts_with('-')
+        || matches!(name, "." | "..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
     {
         anyhow::bail!("{field}: недопустимые символы в имени интерфейса «{name}»");
     }
@@ -362,6 +408,43 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_networks_and_monitoring_limits() {
+        for subnet in ["0.0.0.0/0", "10.8.0.1/24"] {
+            let mut config = minimal_config();
+            config.server.subnet = subnet.parse().unwrap();
+            assert!(config.validate().is_err());
+        }
+        let mut config = minimal_config();
+        config.routing.extra_prefixes = vec!["192.0.2.1/24".parse().unwrap()];
+        assert!(config.validate().is_err());
+        config.routing.extra_prefixes.clear();
+        config.monitoring.enabled = true;
+        config.monitoring.prometheus_enabled = true;
+        config.monitoring.prometheus_port = 0;
+        assert!(config.validate().is_err());
+        config.monitoring.prometheus_port = 9099;
+        config.monitoring.scoring.fast_weight = f64::MAX;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn probe_host_omits_secrets() {
+        for url in [
+            "http://",
+            "https:///path",
+            "https://?token",
+            "http://host/ a",
+            "http://:80/",
+        ] {
+            assert!(validate_url(url).is_err());
+        }
+        assert_eq!(
+            probe_host("https://user:pass@host:80/key?secret#extra"),
+            Some("host:80")
+        );
+    }
+
+    #[test]
     fn speed_switch_validates_selector_without_monitoring() {
         let mut config = minimal_config();
         config.speed_test.enabled = true;
@@ -399,11 +482,14 @@ mod tests {
     fn validate_interface_accepts_valid_names() {
         assert!(validate_interface("wg0", "test").is_ok());
         assert!(validate_interface("eth-1", "test").is_ok());
+        assert!(validate_interface("eth0.100", "test").is_ok());
     }
 
     #[test]
     fn validate_interface_rejects_invalid_names() {
-        assert!(validate_interface("", "test").is_err());
+        for name in ["", "-all", ".", "..", "eth0\""] {
+            assert!(validate_interface(name, "test").is_err());
+        }
         assert!(validate_interface("wg0; rm -rf /", "test").is_err());
         assert!(validate_interface("abcdefghijklmnop", "test").is_err());
     }

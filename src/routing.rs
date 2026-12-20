@@ -9,6 +9,8 @@
 //!
 //! Default route в таблице N обновляется при каждом failover.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, Result};
 use ipnetwork::IpNetwork;
 use serde::Deserialize;
@@ -51,13 +53,103 @@ pub(crate) fn validate_route_table(table: u32) -> Result<()> {
     }
 }
 
+// Метка сервиса в выделенных таблицах. Не затрагиваем маршруты других протоколов.
+const ROUTE_PROTO: &str = "242";
+
+fn has_service_protocol(line: &str) -> bool {
+    let mut fields = line.split_whitespace();
+    while let Some(field) = fields.next() {
+        if field == "proto" && fields.next() == Some(ROUTE_PROTO) {
+            return true;
+        }
+    }
+    false
+}
+
+struct PolicyRule {
+    selector: Vec<String>,
+    created: AtomicBool,
+}
+
+impl PolicyRule {
+    fn new(selector: &[&str]) -> Self {
+        Self {
+            selector: selector.iter().map(|s| s.to_string()).collect(),
+            created: AtomicBool::new(false),
+        }
+    }
+
+    async fn ensure(&self) -> Result<()> {
+        let selector: Vec<_> = self.selector.iter().map(String::as_str).collect();
+        // `ip rule show` не принимает `type`, хотя add/del поддерживают его.
+        let query = selector
+            .strip_suffix(&["type", "unreachable"])
+            .unwrap_or(&selector);
+        let output = crate::util::command_output(
+            Command::new("ip").args(["rule", "show"]).args(query),
+            None,
+        )
+        .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "ip rule show: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if output.stdout.iter().all(u8::is_ascii_whitespace) {
+            let mut args = vec!["rule", "add"];
+            args.extend(selector);
+            args.extend(["protocol", ROUTE_PROTO]);
+            // При отмене recovery команда могла уже изменить сеть.
+            self.created.store(true, Ordering::Relaxed);
+            if let Err(error) = run_ip(&args).await {
+                self.created.store(false, Ordering::Relaxed);
+                return Err(error);
+            }
+        } else {
+            let existing = String::from_utf8_lossy(&output.stdout);
+            if query.len() != selector.len() {
+                anyhow::ensure!(
+                    existing
+                        .lines()
+                        .all(|line| line.split_whitespace().any(|w| w == "unreachable")),
+                    "priority 101 занят другим правилом"
+                );
+            }
+            // После аварийного выхода подхватываем только помеченные правила.
+            if existing.lines().any(has_service_protocol) {
+                self.created.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    async fn cleanup(&self) -> Result<()> {
+        if self.created.load(Ordering::Relaxed) {
+            let mut args = vec!["rule", "del"];
+            args.extend(self.selector.iter().map(String::as_str));
+            args.extend(["protocol", ROUTE_PROTO]);
+            cleanup_ip(&args).await?;
+            self.created.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+struct ProbeTable {
+    interface: String,
+    table: u32,
+    rule: PolicyRule,
+}
+
 /// Управляет policy routing: `ip rule` + `ip route` в отдельной таблице.
 pub struct RoutingSetup {
     route_table: u32,
     server_subnet: IpNetwork,
     extra_prefixes: Vec<IpNetwork>,
-    server_ip: String,
-    probe_tables: Vec<(String, u32)>,
+    server_rule: PolicyRule,
+    client_rule: PolicyRule,
+    guard_rule: PolicyRule,
+    probe_tables: Vec<ProbeTable>,
     vpn_interfaces: Vec<String>,
 }
 
@@ -68,11 +160,32 @@ pub struct ExitRoute {
 }
 
 impl RoutingSetup {
+    /// Проверяем весь диапазон до запуска quick и изменения системных настроек.
+    pub async fn check_tables(config: &Config) -> Result<()> {
+        let mut stale = Vec::new();
+        let first = config.routing.route_table;
+        let count = config.upstream.iter().filter(|u| u.enabled).count();
+        for index in 0..=count {
+            let table = first + index as u32; // диапазон проверен в Config::validate
+            if has_stale_routes(table).await? {
+                stale.push(table);
+            }
+        }
+        // После аварийного выхода не оставляем старый default или extra_prefixes.
+        for table in stale {
+            flush_routes(table).await?;
+        }
+        Ok(())
+    }
+
     /// Настраивает policy routing: ip_forward + ip rule.
     /// Default route устанавливается отдельно через [`RoutingSetup::set_exit_route`].
     pub async fn apply(config: &Config) -> Result<Self> {
         let routing = &config.routing;
 
+        let server_ip = get_interface_ip(&config.server.interface, config.server.subnet).await?;
+        let subnet = config.server.subnet.to_string();
+        let table = routing.route_table.to_string();
         if routing.enable_ip_forward {
             crate::util::enable_ip_forward()?;
         }
@@ -81,7 +194,16 @@ impl RoutingSetup {
             route_table: routing.route_table,
             server_subnet: config.server.subnet,
             extra_prefixes: routing.extra_prefixes.clone(),
-            server_ip: get_interface_ip(&config.server.interface).await?,
+            server_rule: PolicyRule::new(&["priority", "99", "from", &server_ip, "lookup", "main"]),
+            guard_rule: PolicyRule::new(&[
+                "priority",
+                "101",
+                "from",
+                &subnet,
+                "type",
+                "unreachable",
+            ]),
+            client_rule: PolicyRule::new(&["priority", "100", "from", &subnet, "table", &table]),
             vpn_interfaces: config
                 .upstream
                 .iter()
@@ -92,7 +214,21 @@ impl RoutingSetup {
                 .iter()
                 .filter(|u| u.enabled)
                 .enumerate()
-                .map(|(i, u)| (u.interface.clone(), routing.route_table + i as u32 + 1))
+                .map(|(i, u)| {
+                    let table = routing.route_table + i as u32 + 1;
+                    ProbeTable {
+                        interface: u.interface.clone(),
+                        table,
+                        rule: PolicyRule::new(&[
+                            "priority",
+                            "98",
+                            "oif",
+                            &u.interface,
+                            "table",
+                            &table.to_string(),
+                        ]),
+                    }
+                })
                 .collect(),
         };
 
@@ -113,28 +249,31 @@ impl RoutingSetup {
     }
 
     async fn apply_policy_rule(&self) -> Result<()> {
-        let table = self.route_table.to_string();
-        let subnet = self.server_subnet.to_string();
-
-        ensure_rule(&["priority", "99", "from", &self.server_ip, "lookup", "main"]).await?;
-        ensure_rule(&["priority", "101", "from", &subnet, "type", "unreachable"]).await?;
-        ensure_rule(&["priority", "100", "from", &subnet, "table", &table]).await?;
-        Ok(())
+        self.server_rule.ensure().await?;
+        self.guard_rule.ensure().await?;
+        self.client_rule.ensure().await
     }
 
     /// Маршрут для локальных сокетов, привязанных к upstream (ping/curl).
     pub async fn prepare_probe_route(&self, interface: &str) -> Result<()> {
-        let (_, table) = self
+        let probe = self
             .probe_tables
             .iter()
-            .find(|(name, _)| name == interface)
+            .find(|p| p.interface == interface)
             .context("не найдена таблица upstream")?;
-        let table = table.to_string();
         run_ip(&[
-            "route", "replace", "default", "dev", interface, "table", &table,
+            "route",
+            "replace",
+            "default",
+            "dev",
+            interface,
+            "table",
+            &probe.table.to_string(),
+            "proto",
+            ROUTE_PROTO,
         ])
         .await?;
-        ensure_rule(&["priority", "98", "oif", interface, "table", &table]).await
+        probe.rule.ensure().await
     }
 
     /// Обновляет default route (и доп. маршруты) на указанный интерфейс.
@@ -148,7 +287,14 @@ impl RoutingSetup {
             if let Some(gateway) = &route.gateway {
                 args.extend(["via", gateway.as_str(), "onlink"]);
             }
-            args.extend(["dev", route.interface.as_str(), "table", &table]);
+            args.extend([
+                "dev",
+                route.interface.as_str(),
+                "table",
+                &table,
+                "proto",
+                ROUTE_PROTO,
+            ]);
             run_ip(&args).await?;
         }
         Ok(())
@@ -172,84 +318,92 @@ impl RoutingSetup {
     }
 
     pub async fn suspend(&self) -> Result<()> {
-        run_ip(&["route", "flush", "table", &self.route_table.to_string()]).await
+        flush_routes(self.route_table).await
     }
 
-    /// Очищает правила и маршруты. Вызывается при остановке оркестратора.
     pub async fn cleanup(&self) -> Result<()> {
         info!("очистка правил маршрутизации");
-
         let mut results = Vec::new();
-        let table = self.route_table.to_string();
-        let subnet = self.server_subnet.to_string();
-
-        results.push(
-            cleanup_ip(&[
-                "rule",
-                "del",
-                "priority",
-                "99",
-                "from",
-                &self.server_ip,
-                "lookup",
-                "main",
-            ])
-            .await,
-        );
-        for (interface, table) in &self.probe_tables {
-            let table = table.to_string();
-            results.push(
-                cleanup_ip(&[
-                    "rule", "del", "priority", "98", "oif", interface, "table", &table,
-                ])
-                .await,
-            );
-            results.push(cleanup_ip(&["route", "flush", "table", &table]).await);
+        for probe in &self.probe_tables {
+            results.push(probe.rule.cleanup().await);
+            results.push(flush_routes(probe.table).await);
         }
-        results.push(
-            cleanup_ip(&[
-                "rule", "del", "priority", "100", "from", &subnet, "table", &table,
-            ])
-            .await,
-        );
-        results.push(cleanup_ip(&["route", "flush", "table", &table]).await);
-        results.push(
-            cleanup_ip(&[
-                "rule",
-                "del",
-                "priority",
-                "101",
-                "from",
-                &subnet,
-                "type",
-                "unreachable",
-            ])
-            .await,
-        );
-
+        results.push(self.client_rule.cleanup().await);
+        results.push(self.suspend().await);
+        results.push(self.server_rule.cleanup().await);
+        results.push(self.guard_rule.cleanup().await);
         crate::util::cleanup_result(results)
     }
 }
 
-async fn get_interface_ip(interface: &str) -> Result<String> {
+async fn has_stale_routes(table: u32) -> Result<bool> {
+    // Без фильтра proto ядро отдаёт также чужие записи. -N сохраняет
+    // числовые идентификаторы даже при локальных именах в rt_protos.
+    let output = crate::util::command_output(
+        Command::new("ip").args([
+            "-4",
+            "-o",
+            "-N",
+            "route",
+            "show",
+            "table",
+            &table.to_string(),
+        ]),
+        None,
+    )
+    .await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("FIB table does not exist") {
+            return Ok(false);
+        }
+        anyhow::bail!("ip route show table {table}: {}", stderr.trim());
+    }
+    let routes = String::from_utf8_lossy(&output.stdout);
+    anyhow::ensure!(routes.lines().all(has_service_protocol),
+        "таблица маршрутизации {table} содержит сторонние маршруты, выберите свободный диапазон routing.route_table");
+    Ok(!routes.is_empty())
+}
+
+async fn flush_routes(table: u32) -> Result<()> {
+    cleanup_ip(&[
+        "route",
+        "flush",
+        "table",
+        &table.to_string(),
+        "proto",
+        ROUTE_PROTO,
+    ])
+    .await
+}
+
+async fn get_interface_ip(interface: &str, subnet: IpNetwork) -> Result<String> {
     let output = crate::util::command_output(
         Command::new("ip").args(["-4", "-o", "addr", "show", interface]),
         None,
     )
     .await
     .with_context(|| format!("ip addr show {interface}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // Формат: "5: br-xxx    inet 10.42.42.42/24 brd ... scope global ..."
-    for part in stdout.split_whitespace() {
-        if part.contains('.') && part.contains('/') {
-            let ip = part.split('/').next().unwrap_or("");
-            if !ip.is_empty() {
-                return Ok(ip.to_string());
-            }
-        }
-    }
-    anyhow::bail!("не удалось получить IP интерфейса {interface}")
+    anyhow::ensure!(
+        output.status.success(),
+        "ip addr show {interface}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    // Сервер может иметь несколько адресов или маршрутизировать отдельный пул клиентов.
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (_, address) = line.split_once(" inet ")?;
+            let cidr = address
+                .split_whitespace()
+                .next()?
+                .parse::<ipnetwork::Ipv4Network>()
+                .ok()?;
+            Some(cidr.ip())
+        })
+        .min_by_key(|ip| !subnet.contains((*ip).into()))
+        .map(|ip| ip.to_string())
+        .with_context(|| format!("не удалось получить IPv4 интерфейса {interface}"))
 }
 
 async fn run_ip(args: &[&str]) -> Result<()> {
@@ -260,32 +414,6 @@ async fn run_ip(args: &[&str]) -> Result<()> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("ip {}: {}", args.join(" "), stderr.trim());
-    }
-    Ok(())
-}
-
-async fn ensure_rule(selector: &[&str]) -> Result<()> {
-    // `ip rule show` не принимает `type`, хотя add/del поддерживают его.
-    let query = selector
-        .strip_suffix(&["type", "unreachable"])
-        .unwrap_or(selector);
-    let output =
-        crate::util::command_output(Command::new("ip").args(["rule", "show"]).args(query), None)
-            .await?;
-    anyhow::ensure!(
-        output.status.success(),
-        "ip rule show: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if output.stdout.iter().all(u8::is_ascii_whitespace) {
-        let mut args = vec!["rule", "add"];
-        args.extend_from_slice(selector);
-        run_ip(&args).await?;
-    } else if query.len() != selector.len() {
-        anyhow::ensure!(
-            String::from_utf8_lossy(&output.stdout).contains("unreachable"),
-            "priority 101 занят другим правилом"
-        );
     }
     Ok(())
 }
@@ -303,7 +431,9 @@ fn parse_direct_route(output: &str, excluded: &[&str]) -> Option<ExitRoute> {
             }
             let value = |key| words.windows(2).find(|w| w[0] == key).map(|w| w[1]);
             let interface = value("dev")?;
-            if excluded.contains(&interface) {
+            if excluded.contains(&interface)
+                || crate::config::validate_interface(interface, "dev").is_err()
+            {
                 return None;
             }
             let gateway = value("via").map(str::to_owned);
@@ -345,6 +475,24 @@ async fn cleanup_ip(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_exact_service_protocol_is_owned() {
+        assert!(has_service_protocol("default dev lo proto 242 scope 253"));
+        assert!(!has_service_protocol("default dev lo proto 24 metric 242"));
+        assert!(!has_service_protocol("default dev lo proto 4 scope 253"));
+        assert!(!has_service_protocol("default dev lo scope link"));
+    }
+
+    #[test]
+    fn direct_exit_checks_device_names_before_generating_firewall_rules() {
+        let route = parse_direct_route(
+            "default dev eth0\"\ndefault dev -bad\ndefault dev vlan.10 metric 10",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(route.interface, "vlan.10");
+    }
+
     #[test]
     fn direct_exit_preserves_gateway_and_selects_lowest_metric() {
         let output = "default dev wg1\ndefault via 192.0.2.2 dev eth1 metric 200\ndefault via 192.0.2.1 dev eth0 metric 100\ndefault dev eth2 linkdown";

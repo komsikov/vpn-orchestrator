@@ -1,42 +1,138 @@
 //! Общие хелперы: проверка интерфейсов, ping, IP forwarding.
 
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, Result};
 use tokio::process::Command;
 
-pub async fn interface_is_up(name: &str) -> Result<()> {
-    let output = crate::util::command_output(Command::new("ip").args(["link", "show", name]), None)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkState {
+    Missing,
+    Down,
+    Up,
+}
+
+async fn link_state(name: &str) -> Result<LinkState> {
+    let output = command_output(Command::new("ip").args(["link", "show", name]), None)
         .await
         .with_context(|| format!("ip link show {name}"))?;
     if !output.status.success() {
-        anyhow::bail!("интерфейс {name} не найден");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("does not exist") || stderr.contains("Cannot find device") {
+            return Ok(LinkState::Missing);
+        }
+        anyhow::bail!("ip link show {name}: {}: {}", output.status, stderr.trim());
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if link_flags_are_up(&stdout) {
-        Ok(())
-    } else {
-        anyhow::bail!("интерфейс {name} не в состоянии UP")
+    Ok(
+        if link_flags_are_up(&String::from_utf8_lossy(&output.stdout)) {
+            LinkState::Up
+        } else {
+            LinkState::Down
+        },
+    )
+}
+
+pub async fn interface_is_up(name: &str) -> Result<()> {
+    match link_state(name).await? {
+        LinkState::Up => Ok(()),
+        LinkState::Missing => anyhow::bail!("интерфейс {name} не найден"),
+        LinkState::Down => anyhow::bail!("интерфейс {name} не в состоянии UP"),
     }
 }
 
-/// Restore an existing configured interface without recreating it or taking ownership.
-pub async fn restore_existing_interface(name: &str) -> Result<bool> {
-    let output =
-        crate::util::command_output(Command::new("ip").args(["link", "show", name]), None).await?;
-    if !output.status.success() {
-        return Ok(false);
+/// Общий жизненный цикл серверного и исходящего WG/AWG-интерфейсов.
+pub struct QuickInterface {
+    binary: &'static str,
+    path: Option<std::path::PathBuf>,
+    started: AtomicBool,
+}
+
+impl QuickInterface {
+    pub fn new(binary: &'static str, path: Option<std::path::PathBuf>) -> Self {
+        Self {
+            binary,
+            path,
+            started: AtomicBool::new(false),
+        }
     }
-    let output = crate::util::command_output(
-        Command::new("ip").args(["link", "set", "dev", name, "up"]),
-        None,
-    )
-    .await?;
-    anyhow::ensure!(
-        output.status.success(),
-        "ip link set {name} up: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    interface_is_up(name).await?;
-    Ok(true)
+
+    pub async fn ensure(&self, name: &str) -> Result<()> {
+        let state = link_state(name).await?;
+        if state == LinkState::Up {
+            return Ok(());
+        }
+        let path = self
+            .path
+            .as_deref()
+            .with_context(|| format!("интерфейс {name} не поднят и config_path не указан"))?;
+        if state == LinkState::Down {
+            let output = command_output(
+                Command::new("ip").args(["link", "set", "dev", name, "up"]),
+                None,
+            )
+            .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "ip link set {name} up: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        } else {
+            // До завершения up возможна отмена с частично созданным интерфейсом.
+            self.started.store(true, Ordering::Relaxed);
+            self.run("up", path).await?;
+        }
+        interface_is_up(name).await?;
+        tracing::info!(interface = name, "интерфейс поднят");
+        Ok(())
+    }
+
+    pub async fn stop(&self, name: &str) -> Result<()> {
+        if !self.started.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Some(path) = &self.path {
+            if link_state(name).await? != LinkState::Missing {
+                self.run("down", path).await?;
+            }
+        }
+        self.started.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn run(&self, action: &str, path: &Path) -> Result<()> {
+        let binary = self.binary;
+        tracing::info!(binary, action, config = %path.display(), "управление интерфейсом");
+        let output = command_output(Command::new(binary).arg(action).arg(path), None)
+            .await
+            .with_context(|| format!("{binary} {action} {}", path.display()))?;
+        if !output.status.success() {
+            if action == "up" {
+                self.started.store(false, Ordering::Relaxed);
+            }
+            // quick выводит в stderr команды из конфигурации, включая секреты.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let reason = [
+                "already exists",
+                "Operation not permitted",
+                "Permission denied",
+                "Protocol not supported",
+                "No such file or directory",
+                "does not exist",
+                "Configuration parsing error",
+                "command not found",
+            ]
+            .into_iter()
+            .find(|msg| stderr.contains(msg))
+            .unwrap_or("ошибка команды");
+            anyhow::bail!(
+                "{binary} {action} {}: {}: {reason}",
+                path.display(),
+                output.status
+            );
+        }
+        Ok(())
+    }
 }
 
 pub async fn ping_check(interface: &str, target: &str, timeout_secs: u64) -> Result<f64> {

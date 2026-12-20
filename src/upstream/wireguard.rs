@@ -7,28 +7,22 @@
 //! `wg-quick` не перехватывал default route — маршрутизацией управляет
 //! оркестратор.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use tokio::process::Command;
-use tracing::{error, info};
+use anyhow::Result;
 
 use crate::config::UpstreamConfig;
-use crate::util::{interface_is_up, ping_check};
+use crate::util::{ping_check, QuickInterface};
 
 /// Универсальный адаптер для WireGuard и AmneziaWG (оба используют wg-quick / awg-quick).
 pub struct WgUpstream {
     name: String,
     interface: String,
-    config_path: Option<PathBuf>,
-    quick_binary: &'static str,
+    quick: QuickInterface,
     health_target: String,
     health_timeout: u64,
     health_check_interval: u64,
     failover_threshold: u32,
-    started: AtomicBool,
 }
 
 impl WgUpstream {
@@ -36,13 +30,11 @@ impl WgUpstream {
         Ok(Self {
             name: config.name.clone(),
             interface: config.interface.clone(),
-            config_path: config.config_path.clone(),
-            quick_binary,
+            quick: QuickInterface::new(quick_binary, config.config_path.clone()),
             health_target: config.health_check_target.clone(),
             health_timeout: config.health_check_timeout,
             health_check_interval: config.health_check_interval,
             failover_threshold: config.failover_threshold,
-            started: AtomicBool::new(false),
         })
     }
 
@@ -63,42 +55,11 @@ impl WgUpstream {
     }
 
     pub async fn start(&self) -> Result<()> {
-        if interface_is_up(&self.interface).await.is_ok() {
-            return Ok(());
-        }
-        let Some(path) = &self.config_path else {
-            anyhow::bail!(
-                "интерфейс {} не поднят и config_path не указан",
-                self.interface
-            );
-        };
-        if crate::util::restore_existing_interface(&self.interface).await? {
-            return Ok(());
-        }
-        self.started.store(true, Ordering::Relaxed);
-        run_wg_quick(self.quick_binary, "up", path).await?;
-        interface_is_up(&self.interface).await?;
-        info!(upstream = %self.name, interface = %self.interface, "upstream поднят");
-        Ok(())
+        self.quick.ensure(&self.interface).await
     }
 
     pub async fn stop(&self) -> Result<()> {
-        if !self.started.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let Some(path) = &self.config_path else {
-            return Ok(());
-        };
-        let exists = crate::util::command_output(
-            Command::new("ip").args(["link", "show", &self.interface]),
-            None,
-        )
-        .await?;
-        if exists.status.success() {
-            run_wg_quick(self.quick_binary, "down", path).await?;
-        }
-        self.started.store(false, Ordering::Relaxed);
-        Ok(())
+        self.quick.stop(&self.interface).await
     }
 
     pub async fn health_check(&self) -> Result<()> {
@@ -106,18 +67,4 @@ impl WgUpstream {
             .await
             .map(|_| ())
     }
-}
-
-async fn run_wg_quick(binary: &str, action: &str, config_path: &Path) -> Result<()> {
-    let output =
-        crate::util::command_output(Command::new(binary).arg(action).arg(config_path), None)
-            .await
-            .with_context(|| format!("{binary} {action} {}", config_path.display()))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        error!(stderr = %stderr, "{binary} ошибка");
-        anyhow::bail!("{binary} {action}: {stderr}");
-    }
-    Ok(())
 }

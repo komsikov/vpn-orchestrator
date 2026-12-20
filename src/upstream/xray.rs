@@ -117,19 +117,22 @@ impl XrayUpstream {
         Ok(())
     }
 
-    pub async fn health_check(&self) -> Result<()> {
-        // Проверяем, что процесс ещё жив.
-        {
-            let mut guard = self.child.lock().unwrap();
-            if let Some(process) = guard.as_mut() {
-                match process.child.try_wait() {
-                    Ok(Some(status)) => anyhow::bail!("xray process exited: {status}"),
-                    Ok(None) => {}
-                    Err(e) => anyhow::bail!("xray process check: {e}"),
-                }
+    fn check_process(&self) -> Result<()> {
+        let mut guard = self.child.lock().unwrap();
+        if let Some(process) = guard.as_mut() {
+            match process.child.try_wait() {
+                Ok(Some(status)) => anyhow::bail!("xray process exited: {status}"),
+                Ok(None) => {}
+                Err(e) => anyhow::bail!("xray process check: {e}"),
             }
+        } else if self.config_path.is_some() {
+            anyhow::bail!("управляемый процесс xray не запущен");
         }
+        Ok(())
+    }
 
+    pub async fn health_check(&self) -> Result<()> {
+        self.check_process()?;
         ping_check(&self.interface, &self.health_target, self.health_timeout)
             .await
             .map(|_| ())
@@ -289,6 +292,16 @@ async fn scan_output(mut stream: impl AsyncRead + Unpin) -> OutputDiagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_xray_without_child_is_not_ready() {
+        let config: UpstreamConfig =
+            toml::from_str("name='test'\ntype='xray'\ninterface='tun0'\nconfig_path='xray.json'")
+                .unwrap();
+        let upstream = XrayUpstream::new(&config).unwrap();
+        let err = upstream.check_process().unwrap_err();
+        assert!(err.to_string().contains("не запущен"));
+    }
 
     #[tokio::test]
     async fn classifies_large_binary_output_with_a_marker_across_reads() {

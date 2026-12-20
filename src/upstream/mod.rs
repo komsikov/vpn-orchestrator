@@ -98,11 +98,8 @@ pub struct UpstreamManager {
     last_health: Option<Instant>,
     failure_count: u32,
     routing: Option<Arc<RoutingSetup>>,
-    nat: Option<NatSetup>,
+    nat: NatSetup,
     server_interface: String,
-    server_subnet: String,
-    use_nftables: bool,
-    masquerade: bool,
     exit_route: Option<ExitRoute>,
     direct_fallback: bool,
     outage_since: Option<std::time::Instant>,
@@ -178,11 +175,12 @@ impl UpstreamManager {
             last_health: None,
             failure_count: 0,
             routing: Some(Arc::new(routing)),
-            nat: None,
+            nat: NatSetup::new(
+                &config.server.interface,
+                config.server.subnet.to_string(),
+                config.nat.clone(),
+            ),
             server_interface: config.server.interface.clone(),
-            server_subnet: config.server.subnet.to_string(),
-            use_nftables: config.nat.use_nftables,
-            masquerade: config.nat.masquerade,
             exit_route: None,
             direct_fallback: false,
             outage_since: None,
@@ -242,22 +240,6 @@ impl UpstreamManager {
         for i in 0..manager.upstreams.len() {
             manager.request_recovery(i);
         }
-        for i in 0..manager.upstreams.len() {
-            manager.finish_recovery(i).await;
-        }
-        if let Err(error) = manager.select_initial().await {
-            if let Err(cleanup) = manager.shutdown().await {
-                return Err(error.context(format!("ошибка очистки: {cleanup:#}")));
-            }
-            return Err(error);
-        }
-
-        if let Some(ref mut m) = manager.monitor {
-            if let Some(idx) = manager.active_index {
-                m.set_selector_active(idx);
-            }
-        }
-
         manager.publish_metrics();
         Ok(manager)
     }
@@ -289,15 +271,18 @@ impl UpstreamManager {
         };
     }
 
-    async fn select_initial(&mut self) -> Result<()> {
+    pub async fn select_initial(&mut self) {
+        // Все запуски уже идут параллельно. Соблюдаем порядок приоритетов,
+        // оставляя более медленные резервы фоновому циклу после первого успеха.
         for i in 0..self.upstreams.len() {
+            self.finish_recovery(i).await;
             if !self.ready[i] {
                 continue;
             }
             let upstream = &self.upstreams[i];
             match upstream.health_check().await {
                 Ok(()) => match self.activate(i, Activation::Startup).await {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return,
                     Err(error) => {
                         warn!(upstream = self.upstreams[i].name(), error = %format!("{error:#}"),
                               "начальная активация не удалась, пробуем следующий upstream")
@@ -309,7 +294,6 @@ impl UpstreamManager {
             }
         }
         self.enter_outage().await;
-        Ok(())
     }
 
     async fn apply_exit(&mut self, route: &ExitRoute) -> Result<()> {
@@ -318,39 +302,16 @@ impl UpstreamManager {
             .context("маршрутизация недоступна")?
             .set_exit_route(route)
             .await?;
-        if let Some(nat) = self.nat.as_mut() {
-            return nat.switch_interface(&route.interface).await;
-        }
-        self.nat = Some(
-            NatSetup::apply(
-                &self.server_interface,
-                &route.interface,
-                &self.server_subnet,
-                self.use_nftables,
-                self.masquerade,
-            )
-            .await?,
-        );
-        Ok(())
+        self.nat.switch_interface(&route.interface).await
     }
 
     async fn restore_previous_exit(&mut self) -> Result<()> {
         let routing = self.routing.as_ref().context("маршрутизация недоступна")?;
         if let Some(previous) = &self.exit_route {
-            if let Some(nat) = &mut self.nat {
-                nat.switch_interface(&previous.interface).await?;
-            }
+            self.nat.switch_interface(&previous.interface).await?;
             return routing.set_exit_route(previous).await;
         }
-        let suspend = routing.suspend().await;
-        let Some(nat) = &self.nat else {
-            return suspend;
-        };
-        let cleanup = nat.cleanup().await;
-        if cleanup.is_ok() {
-            self.nat = None;
-        }
-        crate::util::cleanup_result(vec![suspend, cleanup])
+        crate::util::cleanup_result(vec![routing.suspend().await, self.nat.cleanup().await])
     }
 
     async fn configure_exit(&mut self, route: ExitRoute, verify: Option<usize>) -> Result<()> {
@@ -384,11 +345,10 @@ impl UpstreamManager {
                 error = error.context(format!(
                     "восстановление NAT/маршрута также не удалось: {rollback:#}"
                 ));
-                if let Some(routing) = &self.routing {
-                    if let Err(suspend) = routing.suspend().await {
-                        error = error
-                            .context(format!("очистка маршрутов также не удалась: {suspend:#}"));
-                    }
+                if let Err(cleanup) = self.restore_previous_exit().await {
+                    error = error.context(format!(
+                        "очистка маршрутов и NAT также не удалась: {cleanup:#}"
+                    ));
                 }
             }
             return Err(error);
@@ -480,6 +440,9 @@ impl UpstreamManager {
                 },
                 None => false,
             };
+            if let Err(cleanup) = self.nat.cleanup().await {
+                error = error.context(format!("ошибка очистки NAT: {cleanup:#}"));
+            }
             error!(event = "direct_fallback_failed", routes_cleared, error = %format!("{error:#}"),
                    "VPN недоступен, настроить прямой выход не удалось");
         }
@@ -520,13 +483,15 @@ impl UpstreamManager {
     }
 
     async fn finish_recovery(&mut self, index: usize) {
-        let Some(task) = self.recovery_tasks[index].take() else {
+        // Если ожидание прервёт SIGTERM, дескриптор остаётся у shutdown.
+        let Some(task) = self.recovery_tasks[index].as_mut() else {
             return;
         };
         let result = task
             .await
             .context("recovery task")
             .and_then(|result| result);
+        self.recovery_tasks[index] = None;
         self.ready[index] = result.is_ok();
         let backoff = &mut self.recovery_backoff[index];
         match result {
@@ -956,9 +921,7 @@ impl UpstreamManager {
             task.abort();
             let _ = task.await;
         }
-        if let Some(nat) = self.nat.take() {
-            results.push(nat.cleanup().await.context("ошибка очистки NAT"));
-        }
+        results.push(self.nat.cleanup().await.context("ошибка очистки NAT"));
         if let Some(routing) = self.routing.take() {
             results.push(
                 routing
