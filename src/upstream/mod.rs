@@ -1,113 +1,134 @@
-//! Upstream-подключения: запуск, health-check, автоматический failover.
-//!
-//! Поддерживаемые типы:
-//! - [`Wg`](UpstreamKind::Wg) — WireGuard (`wg-quick`) и AmneziaWG (`awg-quick`)
-//! - [`Xray`](UpstreamKind::Xray) — через `xray run` (TUN-режим)
-//!
-//! ## Добавление нового протокола
-//! 1. Создать структуру в `upstream/<type>.rs`
-//! 2. Добавить вариант в [`UpstreamKind`]
-//! 3. Добавить match-ветки в методы `UpstreamKind`
-//! 4. Добавить тип в [`UpstreamType`] и в [`create_upstream`]
+//! Запуск исходящих VPN, проверка доступности и автоматическое переключение.
 
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-
 use tokio::task::JoinHandle;
 use tokio::time;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{Config, SpeedTestConfig, UpstreamConfig, UpstreamType};
+use crate::config::{probe_host, Config, SpeedTestConfig, UpstreamConfig, UpstreamType};
 use crate::monitor::{self, Monitor, SharedMetrics, SwitchDecision, SwitchReason};
 use crate::nat::NatSetup;
 use crate::routing::{ExitRoute, RoutingSetup};
+use crate::util::{interface_is_up, ping_check, QuickInterface};
 
-mod wireguard;
 mod xray;
 
-use wireguard::WgUpstream;
 use xray::XrayUpstream;
 
-pub enum UpstreamKind {
-    Wg(WgUpstream),
+enum UpstreamKind {
+    Wg(QuickInterface),
     Xray(XrayUpstream),
 }
 
-impl UpstreamKind {
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Wg(w) => w.name(),
-            Self::Xray(x) => x.name(),
-        }
-    }
-    pub fn interface(&self) -> &str {
-        match self {
-            Self::Wg(w) => w.interface(),
-            Self::Xray(x) => x.interface(),
-        }
-    }
-    pub fn health_check_interval(&self) -> Duration {
-        match self {
-            Self::Wg(w) => w.health_check_interval(),
-            Self::Xray(x) => x.health_check_interval(),
-        }
-    }
-    pub fn failover_threshold(&self) -> u32 {
-        match self {
-            Self::Wg(w) => w.failover_threshold(),
-            Self::Xray(x) => x.failover_threshold(),
-        }
-    }
-    pub async fn start(&self) -> Result<()> {
-        match self {
-            Self::Wg(w) => w.start().await,
-            Self::Xray(x) => x.start().await,
-        }
-    }
-    pub async fn stop(&self) -> Result<()> {
-        match self {
-            Self::Wg(w) => w.stop().await,
-            Self::Xray(x) => x.stop().await,
-        }
-    }
-    pub async fn health_check(&self) -> Result<()> {
-        match self {
-            Self::Wg(w) => w.health_check().await,
-            Self::Xray(x) => x.health_check().await,
-        }
-    }
+struct Upstream {
+    name: String,
+    interface: String,
+    health_target: String,
+    health_timeout: u64,
+    health_interval: Duration,
+    failover_threshold: u32,
+    kind: UpstreamKind,
 }
 
-fn create_upstream(config: &UpstreamConfig) -> Result<UpstreamKind> {
-    match config.upstream_type {
-        UpstreamType::Wireguard => Ok(UpstreamKind::Wg(WgUpstream::new(config, "wg-quick")?)),
-        UpstreamType::Amneziawg => Ok(UpstreamKind::Wg(WgUpstream::new(config, "awg-quick")?)),
-        UpstreamType::Xray => Ok(UpstreamKind::Xray(XrayUpstream::new(config)?)),
+impl Upstream {
+    fn new(config: &UpstreamConfig) -> Self {
+        let path = config.config_path.clone();
+        let kind = match config.upstream_type {
+            UpstreamType::Wireguard => UpstreamKind::Wg(QuickInterface::new("wg-quick", path)),
+            UpstreamType::Amneziawg => UpstreamKind::Wg(QuickInterface::new("awg-quick", path)),
+            UpstreamType::Xray => UpstreamKind::Xray(XrayUpstream::new(path)),
+        };
+        Self {
+            name: config.name.clone(),
+            interface: config.interface.clone(),
+            health_target: config
+                .xray_health_url()
+                .unwrap_or_else(|| config.health_check_target.clone()),
+            health_timeout: config.health_check_timeout,
+            health_interval: Duration::from_secs(config.health_check_interval),
+            failover_threshold: config.failover_threshold,
+            kind,
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn interface(&self) -> &str {
+        &self.interface
+    }
+
+    async fn start(&self) -> Result<()> {
+        match &self.kind {
+            UpstreamKind::Wg(quick) => quick.ensure(&self.interface).await,
+            UpstreamKind::Xray(xray) => {
+                xray.start(&self.name, &self.interface).await?;
+                interface_is_up(&self.interface).await.with_context(|| {
+                    format!(
+                        "проверьте имя и состояние TUN-интерфейса Xray {}",
+                        self.interface
+                    )
+                })
+            }
+        }
+    }
+
+    async fn stop(&self) -> Result<()> {
+        match &self.kind {
+            UpstreamKind::Wg(quick) => quick.stop(&self.interface).await,
+            UpstreamKind::Xray(xray) => xray.stop(&self.name).await,
+        }
+    }
+
+    async fn health_check(&self) -> Result<()> {
+        match &self.kind {
+            UpstreamKind::Wg(_) => {
+                ping_check(&self.interface, &self.health_target, self.health_timeout).await
+            }
+            UpstreamKind::Xray(xray) => {
+                xray.check_process()?;
+                // Xray сам отвечает на ICMP Echo. Из 30 секунд общего лимита
+                // оставляем одну на завершение curl, как при проверке ping.
+                monitor::https_probe(
+                    &self.interface,
+                    &self.health_target,
+                    self.health_timeout.min(29),
+                )
+                .await
+            }
+        }
+    }
+
+    fn verification(&self) -> &'static str {
+        match self.kind {
+            UpstreamKind::Wg(_) => "post_activation_ping",
+            UpstreamKind::Xray(_) => "post_activation_https",
+        }
     }
 }
 
 pub struct UpstreamManager {
-    upstreams: Vec<Arc<UpstreamKind>>,
+    upstreams: Vec<Arc<Upstream>>,
     recovery_tasks: Vec<Option<JoinHandle<Result<()>>>>,
     recovery_backoff: Vec<RecoveryBackoff>,
     ready: Vec<bool>,
     active_index: Option<usize>,
+    last_health: Option<Instant>,
     failure_count: u32,
     routing: Option<Arc<RoutingSetup>>,
-    nat: Option<NatSetup>,
+    nat: NatSetup,
     server_interface: String,
-    server_subnet: String,
-    use_nftables: bool,
-    masquerade: bool,
     exit_route: Option<ExitRoute>,
     direct_fallback: bool,
     outage_since: Option<std::time::Instant>,
     last_outage_log: Option<std::time::Instant>,
     monitor: Option<Monitor>,
-    shared_metrics: SharedMetrics,
+    shared_metrics: Option<SharedMetrics>,
     speed_test: SpeedTestConfig,
     speed_selector: monitor::Selector,
     health_task: Option<JoinHandle<Vec<monitor::HealthProbeOutcome>>>,
@@ -117,7 +138,12 @@ pub struct UpstreamManager {
 
 struct SpeedMeasurement {
     index: usize,
-    result: Result<monitor::QualityResult>,
+    result: Result<f64>,
+}
+
+enum Activation {
+    Startup,
+    WithPostCheck,
 }
 
 const RECOVERY_BASE_MS: u64 = 10_000;
@@ -147,21 +173,15 @@ impl RecoveryBackoff {
 
 impl UpstreamManager {
     pub async fn start(config: &Config) -> Result<Self> {
-        let upstreams: Vec<Arc<UpstreamKind>> = config
-            .upstream
-            .iter()
-            .filter(|u| u.enabled)
-            .map(|c| create_upstream(c).map(Arc::new))
-            .collect::<Result<Vec<_>>>()?;
+        let upstreams: Vec<Arc<Upstream>> = config
+            .enabled_upstreams()
+            .map(|c| Arc::new(Upstream::new(c)))
+            .collect();
 
         let routing = RoutingSetup::apply(config).await?;
-        let shared_metrics: SharedMetrics =
-            std::sync::Arc::new(std::sync::Mutex::new(monitor::MetricsSnapshot::default()));
-        let monitor = if config.monitoring.enabled {
-            Some(Monitor::new(config))
-        } else {
-            None
-        };
+        let monitor = config.monitoring.enabled.then(|| Monitor::new(config));
+        let shared_metrics = (monitor.is_some() && config.monitoring.prometheus_enabled)
+            .then(SharedMetrics::default);
 
         let mut manager = Self {
             ready: vec![false; upstreams.len()],
@@ -169,33 +189,22 @@ impl UpstreamManager {
             recovery_backoff: vec![RecoveryBackoff::default(); upstreams.len()],
             upstreams,
             active_index: None,
+            last_health: None,
             failure_count: 0,
             routing: Some(Arc::new(routing)),
-            nat: None,
+            nat: NatSetup::new(
+                &config.server.interface,
+                config.server.subnet.to_string(),
+                config.nat.clone(),
+            ),
             server_interface: config.server.interface.clone(),
-            server_subnet: config.server.subnet.to_string(),
-            use_nftables: config.nat.use_nftables,
-            masquerade: config.nat.masquerade,
             exit_route: None,
             direct_fallback: false,
             outage_since: None,
             last_outage_log: None,
             monitor,
-            shared_metrics: shared_metrics.clone(),
-            speed_test: if !config.speed_test.enabled
-                && config.monitoring.enabled
-                && config.monitoring.quality_enabled
-            {
-                SpeedTestConfig {
-                    enabled: true,
-                    url: config.monitoring.quality_url.clone(),
-                    interval: config.monitoring.quality_interval,
-                    timeout: config.monitoring.quality_timeout,
-                    min_mbps: 0.0,
-                }
-            } else {
-                config.speed_test.clone()
-            },
+            shared_metrics,
+            speed_test: config.download_probe(),
             speed_selector: monitor::Selector::new(monitor::SelectorConfig {
                 enabled: true,
                 ..config.monitoring.selector.clone()
@@ -224,9 +233,10 @@ impl UpstreamManager {
                   ewma_alpha = config.monitoring.ewma_alpha, scoring = ?config.monitoring.scoring,
                   "настройки проб и scoring");
         }
-        for upstream in config.upstream.iter().filter(|u| u.enabled) {
+        for upstream in config.enabled_upstreams() {
             info!(event = "upstream_health_config", upstream = %upstream.name,
-                  interface = %upstream.interface, target = %upstream.health_check_target,
+                  interface = %upstream.interface, protocol = ?upstream.upstream_type,
+                  target = probe_host(&upstream.health_check_target).unwrap_or(&upstream.health_check_target),
                   interval_secs = upstream.health_check_interval,
                   timeout_secs = upstream.health_check_timeout, threshold = upstream.failover_threshold,
                   "настройки обычного health-check");
@@ -235,120 +245,104 @@ impl UpstreamManager {
         for i in 0..manager.upstreams.len() {
             manager.request_recovery(i);
         }
-        for i in 0..manager.upstreams.len() {
-            manager.finish_recovery(i).await;
-        }
-        if let Err(error) = manager.select_initial().await {
-            if let Err(cleanup) = manager.shutdown().await {
-                return Err(error.context(format!("ошибка очистки: {cleanup:#}")));
-            }
-            return Err(error);
-        }
-
-        if let Some(ref mut m) = manager.monitor {
-            if let Some(idx) = manager.active_index {
-                m.set_selector_active(idx);
-            }
-        }
-
         manager.publish_metrics();
         Ok(manager)
     }
 
-    pub fn shared_metrics(&self) -> SharedMetrics {
+    pub fn shared_metrics(&self) -> Option<SharedMetrics> {
         self.shared_metrics.clone()
-    }
-    pub fn prometheus_enabled(&self) -> bool {
-        self.monitor
-            .as_ref()
-            .map(|m| m.prometheus_enabled())
-            .unwrap_or(false)
-    }
-    pub fn prometheus_port(&self) -> u16 {
-        self.monitor
-            .as_ref()
-            .map(|m| m.prometheus_port())
-            .unwrap_or(9099)
     }
 
     fn publish_metrics(&self) {
-        *self.shared_metrics.lock().unwrap() = monitor::MetricsSnapshot {
-            vpns: self
-                .monitor
-                .as_ref()
-                .map(|m| m.snapshot(self.active_index))
-                .unwrap_or_default(),
+        let (Some(shared), Some(monitor)) = (&self.shared_metrics, &self.monitor) else {
+            return;
+        };
+        let snapshot = monitor::MetricsSnapshot {
+            vpns: monitor.snapshot(self.active_index),
             direct_fallback: self.direct_fallback,
         };
+        *shared.lock().unwrap() = snapshot;
     }
 
-    async fn select_initial(&mut self) -> Result<()> {
+    pub async fn select_initial(&mut self) {
+        // Все запуски уже идут параллельно. Соблюдаем порядок приоритетов,
+        // оставляя более медленные резервы фоновому циклу после первого успеха.
         for i in 0..self.upstreams.len() {
+            self.finish_recovery(i).await;
             if !self.ready[i] {
                 continue;
             }
             let upstream = &self.upstreams[i];
             match upstream.health_check().await {
-                Ok(()) => match self.activate(i).await {
-                    Ok(()) => return Ok(()),
+                Ok(()) => match self.activate(i, Activation::Startup).await {
+                    Ok(()) => return,
                     Err(error) => {
-                        warn!(error = %error, "начальная активация не удалась; пробуем следующий upstream")
+                        warn!(upstream = self.upstreams[i].name(), error = %format!("{error:#}"),
+                              "начальная активация не удалась, пробуем следующий upstream")
                     }
                 },
                 Err(e) => {
-                    warn!(upstream = upstream.name(), error = %e, "health check не прошёл");
+                    warn!(upstream = upstream.name(), error = %format!("{e:#}"), "health check не прошёл");
                 }
             }
         }
         self.enter_outage().await;
-        Ok(())
     }
 
-    async fn configure_exit(&mut self, route: ExitRoute) -> Result<()> {
-        let result: Result<()> = async {
-            if let Some(routing) = &self.routing {
-                routing.set_exit_route(&route).await?;
-            }
-            if let Some(nat) = self.nat.as_mut() {
-                nat.switch_interface(&route.interface).await?;
-            } else {
-                self.nat = Some(
-                    NatSetup::apply(
-                        &self.server_interface,
-                        &route.interface,
-                        &self.server_subnet,
-                        self.use_nftables,
-                        self.masquerade,
-                    )
-                    .await?,
-                );
-            }
-            Ok(())
+    async fn apply_exit(&mut self, route: &ExitRoute) -> Result<()> {
+        self.routing
+            .as_ref()
+            .context("маршрутизация недоступна")?
+            .set_exit_route(route)
+            .await?;
+        self.nat.switch_interface(&route.interface).await
+    }
+
+    async fn restore_previous_exit(&mut self) -> Result<()> {
+        let routing = self.routing.as_ref().context("маршрутизация недоступна")?;
+        if let Some(previous) = &self.exit_route {
+            self.nat.switch_interface(&previous.interface).await?;
+            return routing.set_exit_route(previous).await;
         }
-        .await;
-        if let Err(error) = result {
-            let rollback: Result<()> = async {
-                if let (Some(previous), Some(routing)) = (&self.exit_route, &self.routing) {
-                    if let Some(nat) = &mut self.nat {
-                        nat.switch_interface(&previous.interface).await?;
-                    }
-                    routing.set_exit_route(previous).await?;
-                } else if let Some(routing) = &self.routing {
-                    routing.suspend().await?;
+        crate::util::cleanup_result(vec![routing.suspend().await, self.nat.cleanup().await])
+    }
+
+    async fn configure_exit(&mut self, route: ExitRoute, verify: Option<usize>) -> Result<()> {
+        // Результаты, полученные до изменения маршрута, могут немедленно
+        // переключить выход обратно, даже если его только что проверили.
+        self.stop_selection_probes().await;
+        // До подтверждения сохраняем прежний выход для отката, в том числе
+        // прямой маршрут при восстановлении VPN после полного отказа.
+        let mut result = self.apply_exit(&route).await;
+        if let (Ok(()), Some(index)) = (&result, verify) {
+            time::sleep(Duration::from_secs(1)).await;
+            let upstream = &self.upstreams[index];
+            if let Err(error) = upstream.health_check().await {
+                warn!(event = "vpn_verification_failed", upstream = upstream.name(),
+                      interface = upstream.interface(), verification = upstream.verification(),
+                      error = %format!("{error:#}"), "проверка после применения маршрута и NAT не прошла");
+                let error = error.context("проверка upstream после активации");
+                // При повторной активации прежние правила уже применены.
+                if self.exit_route.as_ref() == Some(&route) {
+                    return Err(error);
                 }
-                Ok(())
+                result = Err(error);
             }
-            .await;
-            if let Err(rollback) = rollback {
-                self.active_index = None;
+        }
+        if let Err(mut error) = result {
+            if let Err(rollback) = self.restore_previous_exit().await {
+                self.clear_active();
                 self.direct_fallback = false;
                 self.exit_route = None;
-                if let Some(routing) = &self.routing {
-                    let _ = routing.suspend().await;
+                self.publish_metrics();
+                error = error.context(format!(
+                    "восстановление NAT/маршрута также не удалось: {rollback:#}"
+                ));
+                if let Err(cleanup) = self.restore_previous_exit().await {
+                    error = error.context(format!(
+                        "очистка маршрутов и NAT также не удалась: {cleanup:#}"
+                    ));
                 }
-                return Err(error.context(format!(
-                    "восстановление NAT/маршрута также не удалось: {rollback}"
-                )));
             }
             return Err(error);
         }
@@ -356,15 +350,25 @@ impl UpstreamManager {
         Ok(())
     }
 
-    async fn activate(&mut self, index: usize) -> Result<()> {
+    async fn activate(&mut self, index: usize, mode: Activation) -> Result<()> {
         let interface = self.upstreams[index].interface().to_string();
         let name = self.upstreams[index].name().to_string();
-        self.configure_exit(ExitRoute {
-            interface: interface.clone(),
-            gateway: None,
-        })
+        let verify = match mode {
+            Activation::Startup => None,
+            Activation::WithPostCheck => Some(index),
+        };
+        self.configure_exit(
+            ExitRoute {
+                interface: interface.clone(),
+                gateway: None,
+            },
+            verify,
+        )
         .await?;
         self.active_index = Some(index);
+        if verify.is_some() {
+            self.last_health = Some(Instant::now());
+        }
         self.speed_selector.set_active(index);
         self.direct_fallback = false;
         self.failure_count = 0;
@@ -372,7 +376,8 @@ impl UpstreamManager {
             m.set_selector_active(index);
         }
         if let Some(since) = self.outage_since.take() {
-            info!(event = "vpn_restored", upstream = %name, outage_secs = since.elapsed().as_secs(), "VPN восстановлен; прямой выход отключён");
+            info!(event = "vpn_restored", upstream = %name, outage_secs = since.elapsed().as_secs(),
+                  verification = self.upstreams[index].verification(), "VPN восстановлен, прямой выход отключён");
         }
         self.last_outage_log = None;
         info!(event = "vpn_activated", upstream = %name, interface = %interface, "активный upstream");
@@ -380,40 +385,59 @@ impl UpstreamManager {
         Ok(())
     }
 
-    async fn enter_outage(&mut self) {
+    fn clear_active(&mut self) {
         self.active_index = None;
         self.speed_selector.clear_active();
         if let Some(m) = &mut self.monitor {
             m.clear_selector_active();
         }
+    }
+
+    async fn enter_outage(&mut self) {
+        self.clear_active();
         if self.outage_since.is_none() {
             self.outage_since = Some(std::time::Instant::now());
             self.last_outage_log = self.outage_since;
             error!(event = "vpn_unavailable", "Нет доступного VPN: все включённые upstream недоступны или не удалось настроить их маршруты");
         }
         self.ensure_direct_fallback().await;
+        self.last_health = Some(Instant::now());
     }
 
     async fn ensure_direct_fallback(&mut self) {
+        let routing = self.routing.clone();
         let result: Result<()> = async {
-            let route = self.routing.as_ref().unwrap().direct_route(&self.server_interface).await?;
+            let routing = routing.as_ref().context("маршрутизация недоступна")?;
+            let route = routing.direct_route(&self.server_interface).await?;
             if !self.direct_fallback || self.exit_route.as_ref() != Some(&route) {
-                self.configure_exit(route.clone()).await?;
+                self.configure_exit(route.clone(), None).await?;
                 self.direct_fallback = true;
                 warn!(event = "direct_fallback_enabled", interface = %route.interface, gateway = ?route.gateway,
                       "VPN недоступен; включён прямой выход через основной интерфейс без VPN");
             } else {
-                self.routing.as_ref().unwrap().set_exit_route(&route).await?;
+                routing.set_exit_route(&route).await?;
             }
             Ok(())
         }.await;
-        if let Err(e) = result {
+        if let Err(mut error) = result {
             self.direct_fallback = false;
             self.exit_route = None;
-            if let Some(routing) = &self.routing {
-                let _ = routing.suspend().await;
+            let routes_cleared = match routing {
+                Some(routing) => match routing.suspend().await {
+                    Ok(()) => true,
+                    Err(cleanup) => {
+                        error = error
+                            .context(format!("очистка маршрутов также не удалась: {cleanup:#}"));
+                        false
+                    }
+                },
+                None => false,
+            };
+            if let Err(cleanup) = self.nat.cleanup().await {
+                error = error.context(format!("ошибка очистки NAT: {cleanup:#}"));
             }
-            error!(event = "direct_fallback_failed", error = %format!("{e:#}"), "VPN недоступен; прямой выход также не настроен, клиентам интернет недоступен");
+            error!(event = "direct_fallback_failed", routes_cleared, error = %format!("{error:#}"),
+                   "VPN недоступен, настроить прямой выход не удалось");
         }
         self.publish_metrics();
         if self
@@ -452,13 +476,15 @@ impl UpstreamManager {
     }
 
     async fn finish_recovery(&mut self, index: usize) {
-        let Some(task) = self.recovery_tasks[index].take() else {
+        // Если ожидание прервёт SIGTERM, дескриптор остаётся у shutdown.
+        let Some(task) = self.recovery_tasks[index].as_mut() else {
             return;
         };
         let result = task
             .await
             .context("recovery task")
             .and_then(|result| result);
+        self.recovery_tasks[index] = None;
         self.ready[index] = result.is_ok();
         let backoff = &mut self.recovery_backoff[index];
         match result {
@@ -499,7 +525,6 @@ impl UpstreamManager {
     }
 
     pub async fn monitor_loop(&mut self) {
-        let mut last_health: Option<std::time::Instant> = None;
         let mut last_monitor: Option<std::time::Instant> = None;
         let mut last_https: Option<std::time::Instant> = None;
         let mut last_speed: Option<std::time::Instant> = None;
@@ -547,14 +572,7 @@ impl UpstreamManager {
                     Err(error) => error!(error = %error, "HTTPS-пробы task завершилась"),
                 }
             }
-            let health_interval = self
-                .active_index
-                .map(|i| self.upstreams[i].health_check_interval())
-                .unwrap_or(Duration::from_secs(10));
-            if last_health.is_none_or(|t| t.elapsed() >= health_interval) {
-                self.check_active().await;
-                last_health = Some(std::time::Instant::now());
-            }
+            self.check_active_if_due(None).await;
             let monitor_due = self.monitor.as_ref().is_some_and(|m| {
                 last_monitor
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(m.health_interval_secs()))
@@ -575,14 +593,17 @@ impl UpstreamManager {
                             self.handle_switch_decision(decision, "health_score").await;
                         }
                     }
-                    Err(error) => error!(error = %error, "ICMP task завершилась"),
+                    Err(error) => error!(error = %error, "задача проверки доступности завершилась"),
                 }
             }
             if monitor_due && self.health_task.is_none() {
                 for i in 0..self.upstreams.len() {
                     self.request_recovery(i);
                 }
-                self.health_task = Some(self.monitor.as_ref().unwrap().start_health_probes());
+                self.health_task = self
+                    .monitor
+                    .as_ref()
+                    .map(|m| m.start_health_probes(self.active_index, &self.ready));
                 last_monitor = Some(std::time::Instant::now());
             }
             let https_due = self.monitor.as_ref().is_some_and(|m| {
@@ -591,12 +612,10 @@ impl UpstreamManager {
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(m.https_interval_secs()))
             });
             if https_due && self.https_task.is_none() {
-                self.https_task = Some(
-                    self.monitor
-                        .as_ref()
-                        .expect("HTTPS task requires monitor")
-                        .start_https_probes(),
-                );
+                self.https_task = self
+                    .monitor
+                    .as_ref()
+                    .map(|m| m.start_https_probes(&self.ready));
                 last_https = Some(std::time::Instant::now());
             }
             if self.speed_test.enabled
@@ -640,7 +659,7 @@ impl UpstreamManager {
             for (index, interface) in interfaces {
                 measurements.push(SpeedMeasurement {
                     index,
-                    result: monitor::quality_probe(&interface, &url, timeout).await,
+                    result: monitor::download_mbps(&interface, &url, timeout).await,
                 });
             }
             measurements
@@ -652,15 +671,12 @@ impl UpstreamManager {
         for measurement in measurements {
             let upstream = &self.upstreams[measurement.index];
             match measurement.result {
-                Ok(result) if result.success => {
-                    speeds[measurement.index] = Some(result.mbps);
-                    info!(upstream = upstream.name(), mbps = result.mbps, "speed test");
-                }
-                Ok(_) => {
-                    warn!(upstream = upstream.name(), "speed test не вернул скорость");
+                Ok(mbps) => {
+                    speeds[measurement.index] = Some(mbps);
+                    info!(upstream = upstream.name(), mbps, "speed test");
                 }
                 Err(error) => {
-                    warn!(upstream = upstream.name(), error = %error, "speed test failed");
+                    warn!(upstream = upstream.name(), error = %format!("{error:#}"), "speed test failed");
                 }
             }
         }
@@ -670,7 +686,13 @@ impl UpstreamManager {
             }
         }
         if let Some(active) = self.active_index {
-            let eligible = speed_candidate(&speeds, active, self.speed_test.min_mbps);
+            if let Some(reason) = speed_skip_reason(&speeds, active, self.speed_test.min_mbps) {
+                debug!(event = "speed_switch_skipped", reason, active = self.upstreams[active].name(),
+                       active_mbps = ?speeds[active], min_mbps = self.speed_test.min_mbps,
+                       "speed test: переключение пропущено");
+                self.speed_selector.set_active(active);
+                return;
+            }
             let scores: Vec<_> = speeds
                 .iter()
                 .enumerate()
@@ -685,24 +707,8 @@ impl UpstreamManager {
                     })
                 })
                 .collect();
-            if eligible.is_none() {
-                let current = speeds[active];
-                let reason = if self.speed_test.min_mbps <= 0.0 {
-                    "diagnostic_only"
-                } else if current.is_none() {
-                    "active_measurement_missing"
-                } else if current.is_some_and(|speed| speed >= self.speed_test.min_mbps) {
-                    "active_speed_sufficient"
-                } else {
-                    "no_faster_candidate"
-                };
-                debug!(event = "speed_switch_skipped", reason, active = self.upstreams[active].name(),
-                       active_mbps = ?current, min_mbps = self.speed_test.min_mbps,
-                       "speed test: переключение пропущено");
-                self.speed_selector.set_active(active); // reset consecutive speed wins
-            } else if let Some(decision) =
-                tracing::info_span!("selector", source = "download_speed")
-                    .in_scope(|| self.speed_selector.evaluate(&scores))
+            if let Some(decision) = tracing::info_span!("selector", source = "download_speed")
+                .in_scope(|| self.speed_selector.evaluate(&scores))
             {
                 info!(from = %decision.from_name, to = %decision.to_name, "speed test: подтверждён кандидат на переключение");
                 self.handle_switch_decision(decision, "download_speed")
@@ -738,53 +744,57 @@ impl UpstreamManager {
             return;
         }
         if let Err(e) = self.upstreams[to_idx].health_check().await {
-            warn!(candidate = %d.to_name, error = %e, "preflight failed — переключение отменено");
+            warn!(candidate = %d.to_name, error = %format!("{e:#}"), "preflight failed — переключение отменено");
             if let Some(ref mut m) = self.monitor {
                 m.set_selector_active(from_idx);
             }
             return;
         }
 
-        let old_index = self.active_index;
-        if let Err(e) = self.activate(to_idx).await {
-            error!(upstream = %d.to_name, error = %e, "ошибка активации при switch");
-            if let Some(ref mut m) = self.monitor {
-                m.set_selector_active(from_idx);
-            }
-            return;
-        }
-
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let active_interface = self.upstreams[to_idx].interface().to_string();
-        match self.upstreams[to_idx].health_check().await {
-            Ok(_) => {
-                info!(event = "vpn_switch_verified", source, to = %d.to_name,
-                      interface = %active_interface, verification = "post_activation_ping",
-                      "verify passed — переключение подтверждено");
+        match self.activate(to_idx, Activation::WithPostCheck).await {
+            Ok(()) => {
+                info!(event = "vpn_switch_verified", source, from = %d.from_name, to = %d.to_name,
+                            interface = self.upstreams[to_idx].interface(), verification = self.upstreams[to_idx].verification(),
+                            "переключение подтверждено")
             }
             Err(e) => {
-                error!(to = %d.to_name, interface = %active_interface, error = %e, "verify failed — rollback");
-                if let Some(prev) = old_index {
-                    if self.upstreams[prev].health_check().await.is_ok()
-                        && self.activate(prev).await.is_ok()
-                    {
-                        return;
+                error!(upstream = %d.to_name, error = %format!("{e:#}"), "ошибка активации при switch");
+                if self.active_index == Some(from_idx) {
+                    self.speed_selector.set_active(from_idx);
+                    if let Some(m) = &mut self.monitor {
+                        m.set_selector_active(from_idx);
                     }
+                    self.check_active_if_due(Some(to_idx)).await;
+                } else {
+                    self.failover(from_idx, Some(to_idx)).await;
                 }
-                self.failover().await;
             }
         }
     }
 
-    async fn check_active(&mut self) {
+    async fn check_active_if_due(&mut self, rejected: Option<usize>) {
+        // Откат и обычный цикл используют один интервал. Две проверки
+        // в одном проходе не должны засчитываться как два отказа.
+        let interval = self
+            .active_index
+            .map(|i| self.upstreams[i].health_interval)
+            .unwrap_or(Duration::from_secs(10));
+        if self
+            .last_health
+            .is_some_and(|last| last.elapsed() < interval)
+        {
+            return;
+        }
         let Some(active_index) = self.active_index else {
-            if let Err(e) = self.try_recover().await {
+            if let Err(e) = self.try_recover(rejected).await {
                 debug!(error = %e, "ожидаем восстановления upstream");
                 self.enter_outage().await;
             }
             return;
         };
-        match self.upstreams[active_index].health_check().await {
+        let result = self.upstreams[active_index].health_check().await;
+        self.last_health = Some(Instant::now());
+        match result {
             Ok(()) => {
                 if self.failure_count > 0 {
                     info!(
@@ -797,35 +807,53 @@ impl UpstreamManager {
             }
             Err(e) => {
                 self.failure_count = self.failure_count.saturating_add(1);
-                let threshold = self.upstreams[active_index].failover_threshold();
-                warn!(upstream = self.upstreams[active_index].name(), error = %e, failures = self.failure_count, threshold, "health check failed");
+                let threshold = self.upstreams[active_index].failover_threshold;
+                warn!(upstream = self.upstreams[active_index].name(), error = %format!("{e:#}"),
+                      failures = self.failure_count, threshold, "health check failed");
                 if self.failure_count >= threshold {
-                    self.failover().await;
+                    self.failover(active_index, rejected).await;
                 }
             }
         }
     }
 
-    async fn failover(&mut self) {
-        let previous = self
-            .active_index
-            .map(|i| self.upstreams[i].name().to_string());
-        warn!(event = "vpn_failover_started", from = ?previous, failures = self.failure_count,
-              "аварийный поиск доступного upstream");
-        if let Err(e) = self.try_recover().await {
-            warn!(event = "vpn_failover_failed", from = ?previous, error = %e,
-                  "VPN failover не удался");
-            self.enter_outage().await;
-        } else {
-            info!(event = "vpn_failover_completed", from = ?previous,
-                  to = self.active_index.map(|i| self.upstreams[i].name()),
-                  verification = "pre_activation_ping_only",
-                  "аварийная активация upstream завершена");
+    async fn failover(&mut self, previous: usize, rejected: Option<usize>) {
+        let from = self.upstreams[previous].name().to_string();
+        warn!(
+            event = "vpn_failover_started",
+            from,
+            failures = self.failure_count,
+            "аварийный поиск доступного upstream"
+        );
+        match self.try_recover(rejected).await {
+            Ok(index) => {
+                let action = if index == previous {
+                    "reactivation"
+                } else {
+                    "switch"
+                };
+                info!(
+                    event = "vpn_failover_completed",
+                    from,
+                    to = self.upstreams[index].name(),
+                    action,
+                    verification = self.upstreams[index].verification(),
+                    "аварийная активация upstream подтверждена"
+                );
+            }
+            Err(e) => {
+                warn!(event = "vpn_failover_failed", from, error = %e, "VPN failover не удался");
+                self.enter_outage().await;
+            }
         }
     }
 
-    async fn try_recover(&mut self) -> Result<()> {
+    async fn try_recover(&mut self, rejected: Option<usize>) -> Result<usize> {
         for i in 0..self.upstreams.len() {
+            // Селектор уже проверил этого кандидата в текущей попытке.
+            if rejected == Some(i) {
+                continue;
+            }
             let upstream = self.upstreams[i].clone();
             if let Err(e) = self.ensure_upstream_ready(i) {
                 debug!(upstream = upstream.name(), error = %e, "не удалось запустить");
@@ -833,17 +861,29 @@ impl UpstreamManager {
             }
             if let Err(error) = upstream.health_check().await {
                 debug!(event = "recovery_candidate_rejected", upstream = upstream.name(),
-                       error = %error, "health-check кандидата не прошёл");
+                       error = %format!("{error:#}"), "health-check кандидата не прошёл");
             } else {
-                match self.activate(i).await {
-                    Ok(()) => return Ok(()),
+                match self.activate(i, Activation::WithPostCheck).await {
+                    Ok(()) => return Ok(i),
                     Err(e) => {
-                        warn!(error = %e, "не удалось активировать upstream при восстановлении")
+                        warn!(upstream = upstream.name(), error = %format!("{e:#}"),
+                              "не удалось активировать upstream при восстановлении")
                     }
                 }
             }
         }
         anyhow::bail!("нет здоровых upstream")
+    }
+
+    async fn stop_selection_probes(&mut self) {
+        if let Some(task) = self.health_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(task) = self.speed_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
@@ -856,18 +896,12 @@ impl UpstreamManager {
             }
         }
         let mut results = Vec::new();
-        if let Some(task) = self.health_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.speed_task.take() {
-            task.abort();
-        }
+        self.stop_selection_probes().await;
         if let Some(task) = self.https_task.take() {
             task.abort();
+            let _ = task.await;
         }
-        if let Some(nat) = self.nat.take() {
-            results.push(nat.cleanup().await.context("ошибка очистки NAT"));
-        }
+        results.push(self.nat.cleanup().await.context("ошибка очистки NAT"));
         if let Some(routing) = self.routing.take() {
             results.push(
                 routing
@@ -888,26 +922,29 @@ impl UpstreamManager {
     }
 }
 
-fn speed_candidate(speeds: &[Option<f64>], active: usize, minimum: f64) -> Option<usize> {
-    let current = speeds.get(active).copied().flatten()?;
-    if minimum <= 0.0 || current >= minimum {
-        return None;
+fn speed_skip_reason(speeds: &[Option<f64>], active: usize, minimum: f64) -> Option<&'static str> {
+    if minimum <= 0.0 {
+        return Some("diagnostic_only");
     }
-    speeds
+    let Some(current) = speeds.get(active).copied().flatten() else {
+        return Some("active_measurement_missing");
+    };
+    if current >= minimum {
+        return Some("active_speed_sufficient");
+    }
+    if !speeds
         .iter()
-        .enumerate()
-        .filter_map(|(i, speed)| {
-            speed
-                .filter(|s| s.is_finite() && *s > current)
-                .map(|s| (i, s))
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(i, _)| i)
+        .flatten()
+        .any(|speed| speed.is_finite() && *speed > current)
+    {
+        return Some("no_faster_candidate");
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{speed_candidate, RecoveryBackoff, RECOVERY_MAX_MS};
+    use super::{speed_skip_reason, RecoveryBackoff, RECOVERY_MAX_MS};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -960,9 +997,19 @@ mod tests {
     #[test]
     fn speed_switch_requires_low_active_speed_and_faster_candidate() {
         let speeds = [Some(2.0), Some(10.0), None];
-        assert_eq!(speed_candidate(&speeds, 0, 5.0), Some(1));
-        assert_eq!(speed_candidate(&speeds, 0, 0.0), None);
-        assert_eq!(speed_candidate(&speeds, 1, 5.0), None);
-        assert_eq!(speed_candidate(&speeds, 2, 5.0), None);
+        assert_eq!(speed_skip_reason(&speeds, 0, 5.0), None);
+        assert_eq!(speed_skip_reason(&speeds, 0, 0.0), Some("diagnostic_only"));
+        assert_eq!(
+            speed_skip_reason(&speeds, 1, 5.0),
+            Some("active_speed_sufficient")
+        );
+        assert_eq!(
+            speed_skip_reason(&speeds, 2, 5.0),
+            Some("active_measurement_missing")
+        );
+        assert_eq!(
+            speed_skip_reason(&speeds, 1, 15.0),
+            Some("no_faster_candidate")
+        );
     }
 }

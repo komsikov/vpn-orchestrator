@@ -1,52 +1,169 @@
 //! Общие хелперы: проверка интерфейсов, ping, IP forwarding.
 
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, Result};
 use tokio::process::Command;
 
-pub async fn interface_is_up(name: &str) -> Result<()> {
-    let output = crate::util::command_output(Command::new("ip").args(["link", "show", name]), None)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkState {
+    Missing,
+    Down,
+    Up,
+}
+
+async fn link_state(name: &str) -> Result<LinkState> {
+    let output = command_output(Command::new("ip").args(["link", "show", name]), None)
         .await
         .with_context(|| format!("ip link show {name}"))?;
     if !output.status.success() {
-        anyhow::bail!("интерфейс {name} не найден");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("does not exist") || stderr.contains("Cannot find device") {
+            return Ok(LinkState::Missing);
+        }
+        anyhow::bail!("ip link show {name}: {}: {}", output.status, stderr.trim());
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if link_flags_are_up(&stdout) {
-        Ok(())
-    } else {
-        anyhow::bail!("интерфейс {name} не в состоянии UP")
-    }
-}
-
-/// Restore an existing configured interface without recreating it or taking ownership.
-pub async fn restore_existing_interface(name: &str) -> Result<bool> {
-    let output =
-        crate::util::command_output(Command::new("ip").args(["link", "show", name]), None).await?;
-    if !output.status.success() {
-        return Ok(false);
-    }
-    let output = crate::util::command_output(
-        Command::new("ip").args(["link", "set", "dev", name, "up"]),
-        None,
+    Ok(
+        if link_flags_are_up(&String::from_utf8_lossy(&output.stdout)) {
+            LinkState::Up
+        } else {
+            LinkState::Down
+        },
     )
-    .await?;
-    anyhow::ensure!(
-        output.status.success(),
-        "ip link set {name} up: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    interface_is_up(name).await?;
-    Ok(true)
 }
 
-pub async fn ping_check(interface: &str, target: &str, timeout_secs: u64) -> Result<f64> {
+pub async fn interface_is_up(name: &str) -> Result<()> {
+    match link_state(name).await? {
+        LinkState::Up => Ok(()),
+        LinkState::Missing => anyhow::bail!("интерфейс {name} не найден"),
+        LinkState::Down => anyhow::bail!("интерфейс {name} не в состоянии UP"),
+    }
+}
+
+/// Общий жизненный цикл серверного и исходящего WG/AWG-интерфейсов.
+pub struct QuickInterface {
+    binary: &'static str,
+    path: Option<std::path::PathBuf>,
+    started: AtomicBool,
+}
+
+impl QuickInterface {
+    pub fn new(binary: &'static str, path: Option<std::path::PathBuf>) -> Self {
+        Self {
+            binary,
+            path,
+            started: AtomicBool::new(false),
+        }
+    }
+
+    pub async fn ensure(&self, name: &str) -> Result<()> {
+        let state = link_state(name).await?;
+        if state == LinkState::Up {
+            return Ok(());
+        }
+        let path = self
+            .path
+            .as_deref()
+            .with_context(|| format!("интерфейс {name} не поднят и config_path не указан"))?;
+        if state == LinkState::Down {
+            let output = command_output(
+                Command::new("ip").args(["link", "set", "dev", name, "up"]),
+                None,
+            )
+            .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "ip link set {name} up: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        } else {
+            // До завершения up возможна отмена с частично созданным интерфейсом.
+            self.started.store(true, Ordering::Relaxed);
+            self.run("up", path).await?;
+        }
+        interface_is_up(name).await?;
+        tracing::info!(interface = name, "интерфейс поднят");
+        Ok(())
+    }
+
+    pub async fn stop(&self, name: &str) -> Result<()> {
+        if !self.started.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Some(path) = &self.path {
+            if link_state(name).await? != LinkState::Missing {
+                self.run("down", path).await?;
+            }
+        }
+        self.started.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn run(&self, action: &str, path: &Path) -> Result<()> {
+        let binary = self.binary;
+        tracing::info!(binary, action, config = %path.display(), "управление интерфейсом");
+        let output = command_output(Command::new(binary).arg(action).arg(path), None)
+            .await
+            .with_context(|| format!("{binary} {action} {}", path.display()))?;
+        if !output.status.success() {
+            if action == "up" {
+                self.started.store(false, Ordering::Relaxed);
+            }
+            let reason = quick_error_reason(&String::from_utf8_lossy(&output.stderr));
+            anyhow::bail!(
+                "{binary} {action} {}: {}: {reason}",
+                path.display(),
+                output.status
+            );
+        }
+        Ok(())
+    }
+}
+
+// В stderr quick попадают команды хуков и секреты. Возвращаем только константы.
+fn quick_error_reason(stderr: &str) -> &'static str {
+    // wg и awg печатают причину перед общей ошибкой разбора. Сопоставляем
+    // glibc и musl только в итоговой строке, пропуская сообщения о повторах.
+    for line in stderr.lines().rev() {
+        let endpoint_error = line.strip_suffix('\'').and_then(|s| s.split_once(": `"));
+        match endpoint_error.map_or(line, |(reason, _)| reason) {
+            "Name or service not known" | "Name does not resolve" => {
+                return "Name or service not known"
+            }
+            "Temporary failure in name resolution" => {
+                return "Temporary failure in name resolution"
+            }
+            "Try again" if endpoint_error.is_some() => {
+                return "Temporary failure in name resolution"
+            }
+            _ => {}
+        }
+    }
+    [
+        "already exists",
+        "Operation not permitted",
+        "Permission denied",
+        "Protocol not supported",
+        "No such file or directory",
+        "does not exist",
+        "Configuration parsing error",
+        "command not found",
+    ]
+    .into_iter()
+    .find(|msg| stderr.contains(msg))
+    .unwrap_or("ошибка команды")
+}
+
+pub async fn ping_check(interface: &str, target: &str, timeout_secs: u64) -> Result<()> {
     let timeout_str = timeout_secs.to_string();
-    let output = crate::util::command_output(
-        Command::new("ping")
-            .kill_on_drop(true)
-            .env("LC_ALL", "C")
-            .args(["-I", interface, "-c", "1", "-W", &timeout_str, target]),
+    // -W ограничивает ожидание ответа, но не время жизни зависшей утилиты.
+    // Даём ей секунду на завершение, сохраняя общий предел сетевой команды.
+    let deadline = std::time::Duration::from_secs(timeout_secs.saturating_add(1).min(30));
+    let output = command_output_with_timeout(
+        Command::new("ping").args(["-I", interface, "-c", "1", "-W", &timeout_str, target]),
         None,
+        deadline,
     )
     .await
     .with_context(|| format!("ping -I {interface} -c 1 -W {timeout_str} {target}"))?;
@@ -60,18 +177,7 @@ pub async fn ping_check(interface: &str, target: &str, timeout_secs: u64) -> Res
             stdout.trim()
         );
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for part in stdout.split_whitespace() {
-        if let Some(rest) = part
-            .strip_prefix("time=")
-            .or_else(|| part.strip_prefix("time<"))
-        {
-            if let Ok(ms) = rest.trim_end_matches("ms").parse::<f64>() {
-                return Ok(ms);
-            }
-        }
-    }
-    Ok(0.0)
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -97,6 +203,18 @@ fn link_flags_are_up(output: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn quick_accepts_plain_resolver_errors_but_ignores_generic_retry_text() {
+        for reason in [
+            "Name or service not known",
+            "Temporary failure in name resolution",
+        ] {
+            let stderr = format!("{reason}\nConfiguration parsing error");
+            assert_eq!(super::quick_error_reason(&stderr), reason);
+        }
+        assert_eq!(super::quick_error_reason("Try again"), "ошибка команды");
+    }
+
+    #[test]
     fn recognizes_administratively_up_tunnels() {
         assert!(super::link_flags_are_up(
             "5: wg0: <POINTOPOINT,NOARP,UP> mtu 1420 state UNKNOWN"
@@ -115,7 +233,7 @@ pub async fn command_output(
     command_output_with_timeout(command, input, std::time::Duration::from_secs(30)).await
 }
 
-async fn command_output_with_timeout(
+pub(crate) async fn command_output_with_timeout(
     command: &mut Command,
     input: Option<&[u8]>,
     timeout: std::time::Duration,

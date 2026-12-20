@@ -6,19 +6,23 @@
 # Серверный VPN-интерфейс (принимает клиентов)
 interface = "wg0"
 # type = "wireguard"          # wireguard (по умолчанию) или amneziawg
+# Адрес IPv4-сети без битов хоста. Префикс /0 запрещён.
 subnet = "10.42.42.0/24"
 listen_port = 51820
 # Если серверный интерфейс уже поднят внешним инструментом (wg-easy, wg-quick и т.д.) —
 # удалите config_path или запускайте с --skip-server.
-# Оркестратор только проверит что интерфейс жив и будет мониторить пиров.
+# Оркестратор проверит состояние UP и будет отслеживать рукопожатия пиров.
 # config_path = "/etc/wireguard/wg0.conf"
 
 # === Upstream VPN — список в порядке приоритета ===
-# Первый здоровый upstream становится активным.
-# При недоступности активного — failover на следующий.
-# Если недоступны все — прямой выход через default route из main, затем возврат на VPN.
-# enabled = false — не запускается, не проверяется, не попадает в метрики.
-# Изменение конфига применяется после перезапуска сервиса.
+# При старте выбирается первый выход, прошедший ping и настройку маршрута/NAT.
+# При отказе сервис снова проверяет готовые выходы, включая текущий.
+# Если ни один не подходит, возможен прямой выход без VPN через main.
+# Каждый включённый резерв проверяется, даже если работает только основной.
+# enabled = false исключает выход из запуска, проверок, таблиц проб и метрик.
+# Для исходящих WG/AWG имя файла должно быть <interface>.conf.
+# В секции [Interface] каждого такого файла укажите Table = off.
+# Изменения конфига применяются после перезапуска сервиса.
 
 # Primary: WireGuard
 # [[upstream]]
@@ -54,37 +58,45 @@ health_check_target = "1.1.1.1"
 health_check_timeout = 3
 failover_threshold = 3
 
-# Backup 2: Xray / 3x-ui (TUN-режим)
+# Резерв Xray / 3x-ui. См. xray/config.example.json и docs/configuration.md.
+# Замените демонстрационный outbound. Имя TUN должно совпадать с interface.
+# Xray проверяется по HTTPS даже при отключённом мониторинге. Допустим
+# также IPv4-адрес, если у сервера есть действительный сертификат на этот IP.
 # [[upstream]]
 # name = "backup-3xui"
 # type = "xray"
 # interface = "tun0"
 # config_path = "/etc/xray/config.json"
 # health_check_interval = 15
-# health_check_target = "1.1.1.1"
+# health_check_target = "https://1.1.1.1"
 # health_check_timeout = 5
 # failover_threshold = 3
 
 [routing]
+# В Docker включите IPv4 forwarding на хосте и задайте здесь false.
 enable_ip_forward = true
 route_table = 100
-# Таблицы 100–102 зарезервированы для клиентов и проб двух включённых upstream.
+# Зарезервируйте приоритеты ip rule 98–101.
+# Таблицы 100–102 нужны для клиентов и проб двух включённых upstream.
+# Выберите диапазон без сторонних маршрутов. Сервис использует proto 242.
 # Дополнительные маршруты внутри клиентской таблицы (источники: server.subnet)
 extra_prefixes = []
 
 [nat]
+# При false настройте FORWARD и обратную маршрутизацию самостоятельно.
 masquerade = true
+# nftables требует поддержки комментария таблицы, iptables — модуля comment.
 use_nftables = true
 
 # === Замер скорости upstream-ов ===
-# Периодически загружает тестовый файл через каждый upstream-интерфейс
-# и логирует скорость. При min_mbps > 0 — переключается на более быстрый,
+# Нужен прямой URL бинарного файла (HTTP 200, от 100 000 байт).
+# При min_mbps > 0 возможен переход на более быстрый VPN,
 # если активный upstream ниже порога. Защита от частых переключений задаётся
 # полями monitoring.selector (hold/cooldown/advantage/consecutive_wins),
 # даже когда selector.enabled = false. Замер — одно соединение до URL, не Speedtest Multi.
 
 [speed_test]
-# По умолчанию выключен: каждая проба скачивает файл через каждый upstream.
+# Учитывайте трафик на каждом доступном выходе. Пробы идут по очереди.
 enabled = false
 url = "https://speed.cloudflare.com/__down?bytes=10000000"  # 10 MB
 interval = 300          # секунды между замерами
@@ -92,8 +104,8 @@ timeout = 30            # таймаут загрузки (секунды)
 min_mbps = 0.0          # порог переключения (0 = только логирование)
 
 # === Логирование ===
-# По умолчанию логи идут в stdout.
-# Укажите file, чтобы писать в файл вместо stdout.
+# В этом примере логи пишутся в файл. Для docker logs или journald
+# закомментируйте file. Переменная RUST_LOG имеет приоритет над level.
 # level: trace / debug / info / warn / error (по умолчанию info).
 # max_size_mb: ротация при превышении размера (0 = без лимита).
 # keep_mb: сколько МБ оставить при ротации (последние записи).
@@ -106,7 +118,7 @@ level = "info"
 max_size_mb = 10            # ротация при превышении (0 = без лимита)
 keep_mb = 1                 # сколько МБ оставить при ротации
 
-# === Расширенный мониторинг (полный пример и scoring-поля — в README) ===
+# === Расширенный мониторинг и оценка качества (см. docs/monitoring.md) ===
 [monitoring]
 enabled = false
 health_targets = ["1.1.1.1", "8.8.8.8"]
@@ -114,7 +126,7 @@ health_interval = 15
 health_timeout = 2
 health_probe_count = 5
 https_enabled = true
-# Проверка доступности нужных сервисов через каждый upstream.
+# HTTPS-пробы через upstream с подготовленным маршрутом проб.
 # Все URL имеют одинаковый вес в HTTPS-score.
 https_targets = [
   "https://www.youtube.com/generate_204",
