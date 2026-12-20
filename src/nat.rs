@@ -11,9 +11,7 @@ use tracing::info;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct NatConfig {
-    #[serde(default = "crate::config::default_true")]
     pub masquerade: bool,
-    #[serde(default = "crate::config::default_true")]
     pub use_nftables: bool,
 }
 
@@ -159,54 +157,58 @@ fn nftables_script(server: &str, upstream: &str, subnet: &str, replace: bool) ->
     )
 }
 
-/// Генерирует список iptables-правил (action: "-A" — добавить, "-D" — удалить).
-fn iptables_rules(server: &str, upstream: &str, subnet: &str, action: &str) -> Vec<Vec<String>> {
-    let mut rules = vec![
-        vec![
-            action.into(),
-            "FORWARD".into(),
-            "-i".into(),
-            server.into(),
-            "-o".into(),
-            upstream.into(),
-            "-j".into(),
-            "ACCEPT".into(),
-        ],
-        vec![
-            action.into(),
-            "FORWARD".into(),
-            "-i".into(),
-            upstream.into(),
-            "-o".into(),
-            server.into(),
-            "-m".into(),
-            "conntrack".into(),
-            "--ctstate".into(),
-            "RELATED,ESTABLISHED".into(),
-            "-j".into(),
-            "ACCEPT".into(),
-        ],
-        vec![
-            "-t".into(),
-            "nat".into(),
-            action.into(),
-            "POSTROUTING".into(),
-            "-s".into(),
-            subnet.into(),
-            "-o".into(),
-            upstream.into(),
-            "-j".into(),
-            "MASQUERADE".into(),
-        ],
-    ];
-    for rule in &mut rules {
-        let jump = rule.len() - 2;
-        rule.splice(
-            jump..jump,
-            ["-m", "comment", "--comment", "vpn-orchestrator"].map(String::from),
-        );
-    }
-    rules
+/// Одинаковые аргументы для добавления и удаления собственных правил.
+fn iptables_rules<'a>(
+    server: &'a str,
+    upstream: &'a str,
+    subnet: &'a str,
+    action: &'a str,
+) -> [Vec<&'a str>; 3] {
+    let rule = |mut args: Vec<&'a str>, target: &'static str| {
+        args.extend([
+            "-m",
+            "comment",
+            "--comment",
+            "vpn-orchestrator",
+            "-j",
+            target,
+        ]);
+        args
+    };
+    [
+        rule(
+            vec![action, "FORWARD", "-i", server, "-o", upstream],
+            "ACCEPT",
+        ),
+        rule(
+            vec![
+                action,
+                "FORWARD",
+                "-i",
+                upstream,
+                "-o",
+                server,
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "RELATED,ESTABLISHED",
+            ],
+            "ACCEPT",
+        ),
+        rule(
+            vec![
+                "-t",
+                "nat",
+                action,
+                "POSTROUTING",
+                "-s",
+                subnet,
+                "-o",
+                upstream,
+            ],
+            "MASQUERADE",
+        ),
+    ]
 }
 
 async fn nft_delete_table() -> Result<()> {
@@ -241,7 +243,7 @@ async fn run_nft(script: &str) -> Result<()> {
     Ok(())
 }
 
-async fn run_iptables(args: &[String]) -> Result<()> {
+async fn run_iptables(args: &[&str]) -> Result<()> {
     let display = args.join(" ");
     let output = crate::util::command_output(Command::new("iptables").args(args), None)
         .await
@@ -249,7 +251,7 @@ async fn run_iptables(args: &[String]) -> Result<()> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if args.iter().any(|arg| arg == "-D")
+        if args.contains(&"-D")
             && stderr.contains("Bad rule (does a matching rule exist in that chain?)")
         {
             return Ok(());
@@ -301,28 +303,18 @@ mod tests {
     }
 
     #[test]
-    fn iptables_rules_apply_has_three_rules() {
-        let rules = iptables_rules("wg0", "wg1", "10.8.0.0/24", "-A");
-        assert_eq!(rules.len(), 3);
-        assert!(rules[0].contains(&"-A".to_string()));
-        assert!(rules[0].contains(&"wg0".to_string()));
-        assert!(rules[2].contains(&"MASQUERADE".to_string()));
-    }
-
-    #[test]
-    fn iptables_rules_delete_uses_d_flag() {
-        let rules = iptables_rules("wg0", "wg1", "10.8.0.0/24", "-D");
-        assert!(rules[0].contains(&"-D".to_string()));
-        assert!(rules[1].contains(&"-D".to_string()));
-        assert!(rules[2].contains(&"-D".to_string()));
-    }
-
-    #[test]
     fn iptables_rules_apply_and_delete_mirror() {
-        let apply = iptables_rules("wg0", "wg1", "10.8.0.0/24", "-A");
-        let delete = iptables_rules("wg0", "wg1", "10.8.0.0/24", "-D");
-        for (a, d) in apply.iter().zip(delete.iter()) {
-            assert_eq!(a.len(), d.len());
+        let expected = [
+            "-A FORWARD -i wg0 -o wg1 -m comment --comment vpn-orchestrator -j ACCEPT",
+            "-A FORWARD -i wg1 -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment vpn-orchestrator -j ACCEPT",
+            "-t nat -A POSTROUTING -s 10.8.0.0/24 -o wg1 -m comment --comment vpn-orchestrator -j MASQUERADE",
+        ];
+        for action in ["-A", "-D"] {
+            let rules = iptables_rules("wg0", "wg1", "10.8.0.0/24", action);
+            for (args, template) in rules.iter().zip(expected) {
+                let rule = template.replace("-A", action);
+                assert!(args.iter().copied().eq(rule.split_whitespace()), "{args:?}");
+            }
         }
     }
 }

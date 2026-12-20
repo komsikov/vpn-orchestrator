@@ -9,19 +9,22 @@ src/
 ├── server.rs          — серверный WG/AWG-интерфейс
 ├── routing.rs         — policy routing
 ├── nat.rs             — nftables/iptables
-├── util.rs            — сетевые утилиты
+├── util.rs            — сетевые утилиты и QuickInterface для WG/AWG
 ├── monitor.rs         — пробы, selector и Prometheus
 └── upstream/
-    ├── mod.rs         — UpstreamManager и failover
-    ├── wireguard.rs   — WireGuard и AmneziaWG
-    └── xray.rs        — Xray TUN
+    ├── mod.rs         — Upstream, выбор выхода и восстановление
+    └── xray.rs        — управление дочерним процессом Xray и его диагностика
 ```
+
+Серверный и исходящие интерфейсы WG/AWG используют общий `QuickInterface`. Настройки проверки доступности хранятся в `Upstream`. WG/AWG используют ping. Для Xray оркестратор проверяет состояние управляемого процесса, затем вызывает общую `monitor::https_probe` через TUN.
+
+Порядок включённых выходов задаёт `Config::enabled_upstreams`. Этот порядок связывает таблицы проб, фоновые задачи и метрики. При выборе прямого маршрута учитывайте и отключённые интерфейсы, чтобы случайно не направить трафик через один из них.
 
 ## Добавление протокола
 
-1. Создайте адаптер в `src/upstream/<type>.rs` с методами `start`, `stop`, `health_check`, `name`, `interface`, `health_check_interval` и `failover_threshold`.
-2. Добавьте вариант в `UpstreamKind` и ветки dispatch в `src/upstream/mod.rs`.
-3. Добавьте вариант в `UpstreamType` и его создание в `create_upstream`.
+1. Добавьте тип в `UpstreamType` и выберите обработчик в `Upstream::new`.
+2. Если протокол требует отдельного управления, добавьте вариант в `UpstreamKind` и реализацию в `src/upstream/<type>.rs`.
+3. Подключите запуск и остановку в `Upstream::start` и `Upstream::stop`. В `Upstream::health_check` и фоновом мониторинге выберите пробы, проверяющие доступность через этот протокол. Укажите тип контрольной пробы в `Upstream::verification`.
 4. Добавьте проверку конфигурации и сценарные тесты для запуска, failover и очистки.
 
 ## Проверки

@@ -22,11 +22,8 @@ use crate::config::Config;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct RoutingConfig {
-    #[serde(default = "crate::config::default_true")]
     pub enable_ip_forward: bool,
-    #[serde(default = "default_route_table")]
     pub route_table: u32,
-    #[serde(default)]
     pub extra_prefixes: Vec<IpNetwork>,
 }
 
@@ -34,14 +31,10 @@ impl Default for RoutingConfig {
     fn default() -> Self {
         Self {
             enable_ip_forward: true,
-            route_table: default_route_table(),
+            route_table: 100,
             extra_prefixes: Vec::new(),
         }
     }
-}
-
-fn default_route_table() -> u32 {
-    100
 }
 
 pub(crate) fn validate_route_table(table: u32) -> Result<()> {
@@ -164,7 +157,7 @@ impl RoutingSetup {
     pub async fn check_tables(config: &Config) -> Result<()> {
         let mut stale = Vec::new();
         let first = config.routing.route_table;
-        let count = config.upstream.iter().filter(|u| u.enabled).count();
+        let count = config.enabled_upstreams().count();
         for index in 0..=count {
             let table = first + index as u32; // диапазон проверен в Config::validate
             if has_stale_routes(table).await? {
@@ -210,9 +203,7 @@ impl RoutingSetup {
                 .map(|u| u.interface.clone())
                 .collect(),
             probe_tables: config
-                .upstream
-                .iter()
-                .filter(|u| u.enabled)
+                .enabled_upstreams()
                 .enumerate()
                 .map(|(i, u)| {
                     let table = routing.route_table + i as u32 + 1;

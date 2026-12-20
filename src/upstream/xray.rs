@@ -17,52 +17,21 @@ use tokio::task::JoinHandle;
 use tokio::time;
 use tracing::{info, warn};
 
-use crate::config::UpstreamConfig;
-use crate::util::ping_check;
-
-/// Адаптер для Xray / 3x-ui: запускает xray как дочерний процесс с TUN-интерфейсом.
-pub struct XrayUpstream {
-    name: String,
-    interface: String,
+/// Без config_path процессом Xray управляет внешний сервис.
+pub(super) struct XrayUpstream {
     config_path: Option<PathBuf>,
-    health_target: String,
-    health_timeout: u64,
-    health_check_interval: u64,
-    failover_threshold: u32,
     child: Mutex<Option<XrayProcess>>,
 }
 
 impl XrayUpstream {
-    pub fn new(config: &UpstreamConfig) -> Result<Self> {
-        Ok(Self {
-            name: config.name.clone(),
-            interface: config.interface.clone(),
-            config_path: config.config_path.clone(),
-            health_target: config.health_check_target.clone(),
-            health_timeout: config.health_check_timeout,
-            health_check_interval: config.health_check_interval,
-            failover_threshold: config.failover_threshold,
+    pub(super) fn new(config_path: Option<PathBuf>) -> Self {
+        Self {
+            config_path,
             child: Mutex::new(None),
-        })
+        }
     }
 
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn interface(&self) -> &str {
-        &self.interface
-    }
-
-    pub fn health_check_interval(&self) -> Duration {
-        Duration::from_secs(self.health_check_interval)
-    }
-
-    pub fn failover_threshold(&self) -> u32 {
-        self.failover_threshold
-    }
-
-    pub async fn start(&self) -> Result<()> {
+    pub(super) async fn start(&self, name: &str, interface: &str) -> Result<()> {
         let previous = {
             let mut guard = self.child.lock().unwrap();
             let status = match guard.as_mut() {
@@ -76,7 +45,7 @@ impl XrayUpstream {
             guard.take().zip(status)
         };
         if let Some((process, status)) = previous {
-            process.log_exit(&self.name, status).await;
+            process.log_exit(name, status).await;
         }
 
         let Some(config_path) = &self.config_path else {
@@ -101,23 +70,23 @@ impl XrayUpstream {
             status.and_then(|status| guard.take().map(|process| (process, status)))
         };
         if let Some((process, status)) = exited {
-            process.log_exit(&self.name, status).await;
+            process.log_exit(name, status).await;
             anyhow::bail!("xray завершился преждевременно: {status}");
         }
-        info!(upstream = %self.name, interface = %self.interface, "xray запущен");
+        info!(upstream = %name, interface = %interface, "xray запущен");
         Ok(())
     }
 
-    pub async fn stop(&self) -> Result<()> {
+    pub(super) async fn stop(&self, name: &str) -> Result<()> {
         let process = self.child.lock().unwrap().take();
         if let Some(process) = process {
             process.stop().await?;
-            info!(upstream = %self.name, "xray остановлен");
+            info!(upstream = %name, "xray остановлен");
         }
         Ok(())
     }
 
-    fn check_process(&self) -> Result<()> {
+    pub(super) fn check_process(&self) -> Result<()> {
         let mut guard = self.child.lock().unwrap();
         if let Some(process) = guard.as_mut() {
             match process.child.try_wait() {
@@ -129,13 +98,6 @@ impl XrayUpstream {
             anyhow::bail!("управляемый процесс xray не запущен");
         }
         Ok(())
-    }
-
-    pub async fn health_check(&self) -> Result<()> {
-        self.check_process()?;
-        ping_check(&self.interface, &self.health_target, self.health_timeout)
-            .await
-            .map(|_| ())
     }
 }
 
@@ -295,10 +257,7 @@ mod tests {
 
     #[test]
     fn managed_xray_without_child_is_not_ready() {
-        let config: UpstreamConfig =
-            toml::from_str("name='test'\ntype='xray'\ninterface='tun0'\nconfig_path='xray.json'")
-                .unwrap();
-        let upstream = XrayUpstream::new(&config).unwrap();
+        let upstream = XrayUpstream::new(Some("xray.json".into()));
         let err = upstream.check_process().unwrap_err();
         assert!(err.to_string().contains("не запущен"));
     }

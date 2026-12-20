@@ -110,21 +110,7 @@ impl QuickInterface {
             if action == "up" {
                 self.started.store(false, Ordering::Relaxed);
             }
-            // quick выводит в stderr команды из конфигурации, включая секреты.
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let reason = [
-                "already exists",
-                "Operation not permitted",
-                "Permission denied",
-                "Protocol not supported",
-                "No such file or directory",
-                "does not exist",
-                "Configuration parsing error",
-                "command not found",
-            ]
-            .into_iter()
-            .find(|msg| stderr.contains(msg))
-            .unwrap_or("ошибка команды");
+            let reason = quick_error_reason(&String::from_utf8_lossy(&output.stderr));
             anyhow::bail!(
                 "{binary} {action} {}: {}: {reason}",
                 path.display(),
@@ -135,7 +121,41 @@ impl QuickInterface {
     }
 }
 
-pub async fn ping_check(interface: &str, target: &str, timeout_secs: u64) -> Result<f64> {
+// В stderr quick попадают команды хуков и секреты. Возвращаем только константы.
+fn quick_error_reason(stderr: &str) -> &'static str {
+    // wg и awg печатают причину перед общей ошибкой разбора. Сопоставляем
+    // glibc и musl только в итоговой строке, пропуская сообщения о повторах.
+    for line in stderr.lines().rev() {
+        let endpoint_error = line.strip_suffix('\'').and_then(|s| s.split_once(": `"));
+        match endpoint_error.map_or(line, |(reason, _)| reason) {
+            "Name or service not known" | "Name does not resolve" => {
+                return "Name or service not known"
+            }
+            "Temporary failure in name resolution" => {
+                return "Temporary failure in name resolution"
+            }
+            "Try again" if endpoint_error.is_some() => {
+                return "Temporary failure in name resolution"
+            }
+            _ => {}
+        }
+    }
+    [
+        "already exists",
+        "Operation not permitted",
+        "Permission denied",
+        "Protocol not supported",
+        "No such file or directory",
+        "does not exist",
+        "Configuration parsing error",
+        "command not found",
+    ]
+    .into_iter()
+    .find(|msg| stderr.contains(msg))
+    .unwrap_or("ошибка команды")
+}
+
+pub async fn ping_check(interface: &str, target: &str, timeout_secs: u64) -> Result<()> {
     let timeout_str = timeout_secs.to_string();
     // -W ограничивает ожидание ответа, но не время жизни зависшей утилиты.
     // Даём ей секунду на завершение, сохраняя общий предел сетевой команды.
@@ -157,18 +177,7 @@ pub async fn ping_check(interface: &str, target: &str, timeout_secs: u64) -> Res
             stdout.trim()
         );
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for part in stdout.split_whitespace() {
-        if let Some(rest) = part
-            .strip_prefix("time=")
-            .or_else(|| part.strip_prefix("time<"))
-        {
-            if let Ok(ms) = rest.trim_end_matches("ms").parse::<f64>() {
-                return Ok(ms);
-            }
-        }
-    }
-    Ok(0.0)
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -193,6 +202,18 @@ fn link_flags_are_up(output: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quick_accepts_plain_resolver_errors_but_ignores_generic_retry_text() {
+        for reason in [
+            "Name or service not known",
+            "Temporary failure in name resolution",
+        ] {
+            let stderr = format!("{reason}\nConfiguration parsing error");
+            assert_eq!(super::quick_error_reason(&stderr), reason);
+        }
+        assert_eq!(super::quick_error_reason("Try again"), "ошибка команды");
+    }
+
     #[test]
     fn recognizes_administratively_up_tunnels() {
         assert!(super::link_flags_are_up(

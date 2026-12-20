@@ -29,8 +29,8 @@ if name == "ip":
     if args[:2] == ["link", "show"] and (root / ("hang-" + args[2])).exists():
         (root / "hanging-link").write_text(str(os.getpid()))
         time.sleep(60)
-    if args[:3] == ["link", "show", "wg0"] and (root / "server-down").exists():
-        print('Device "wg0" does not exist.', file=sys.stderr)
+    if args[:2] == ["link", "show"] and (root / (args[2] + "-missing")).exists():
+        print(f'Device "{args[2]}" does not exist.', file=sys.stderr)
         sys.exit(1)
     if args[:2] == ["link", "show"] and (root / (args[2] + "-link-down")).exists():
         print("5: test: <POINTOPOINT,NOARP> mtu 1420 state DOWN")
@@ -61,7 +61,10 @@ if name == "ip":
         print(" ".join(args[2:]) + " proto 242")
 elif name in ("wg-quick", "awg-quick"):
     if args[0] == "up":
-        (root / "server-down").unlink(missing_ok=True)
+        if (root / "quick-stderr").exists():
+            print((root / "quick-stderr").read_text(), file=sys.stderr)
+            sys.exit(1)
+        (root / (Path(args[1]).stem + "-missing")).unlink(missing_ok=True)
         if (root / "quick-conflict").exists():
             print("wg0 already exists, hook-token", file=sys.stderr)
             sys.exit(1)
@@ -95,17 +98,25 @@ elif name == "ping":
     print("1 packets transmitted, 0 received, 100% packet loss" if down else "1 packets transmitted, 1 received, 0% packet loss")
     sys.exit(1 if down else 0)
 elif name == "curl":
+    interface = args[args.index("--interface") + 1].removeprefix("if!")
     if any("%{speed_download}" in arg for arg in args):
         if (root / "slow-speed-test").exists():
             (root / "slow-speed-pid").write_text(str(os.getpid()))
             time.sleep(4)
-        interface = args[args.index("--interface") + 1]
         print("302" if (root / "download-redirect").exists() else "200")
         print("0" if (root / "download-redirect").exists() else "1000000")
-        print("250000" if interface == "if!wg1" else "1250000")
+        print("250000" if interface == "wg1" else "1250000")
         print("application/octet-stream")
         print("192.0.2.1\n0.01\n0.02\n0.03\n0.04\n1\nhttps://test.invalid/file")
     else:
+        post = root / (interface + "-post-ping")
+        if post.exists():
+            post.unlink()
+            print("503")
+            sys.exit(0)
+        if interface.startswith("tun") and (root / (interface + "-down")).exists():
+            print("curl error for " + args[-1], file=sys.stderr)
+            sys.exit(35)
         if (root / "slow-https-probe").exists():
             time.sleep(4)
         print("403" if (root / "https-forbidden").exists() else "200")
@@ -162,12 +173,24 @@ interface = "wg2"
 health_check_interval = 1
 health_check_timeout = 1
 failover_threshold = 1
+{extra_upstreams}
 [routing]
 enable_ip_forward = false
 [nat]
 masquerade = {nat}
 use_nftables = {nft}
 {extra}
+'''
+
+EXTERNAL_XRAY = '''
+[[upstream]]
+name = "external"
+type = "xray"
+interface = "tun3"
+health_check_target = "https://check.invalid/private?token=hidden"
+health_check_timeout = 2
+health_check_interval = 1
+failover_threshold = 1
 '''
 
 class LifecycleTests(unittest.TestCase):
@@ -195,11 +218,16 @@ class LifecycleTests(unittest.TestCase):
         self.log.close()
         self.temp.cleanup()
 
-    def start(self, *, nat=False, nft=False, extra="", server="", disabled="", threshold=1):
+    def start(self, *, nat=False, nft=False, extra="", server="", extra_upstreams="", threshold=1, managed=None):
         config = self.root / "config.toml"
-        config.write_text(CONFIG.format(
-            nat=str(nat).lower(), nft=str(nft).lower(), extra=extra, server=server, threshold=threshold
-        ).replace("[routing]", disabled + "\n[routing]"))
+        contents = CONFIG.format(
+            nat=str(nat).lower(), nft=str(nft).lower(), extra=extra, server=server,
+            threshold=threshold, extra_upstreams=extra_upstreams,
+        )
+        if managed:
+            line = f'interface = "{managed}"'
+            contents = contents.replace(line, f'{line}\nconfig_path = "{self.root}/{managed}.conf"')
+        config.write_text(contents)
         self.process = subprocess.Popen([str(BINARY), "-c", str(config)], env=self.env, stdout=self.log, stderr=self.log)
 
     def commands(self):
@@ -229,7 +257,7 @@ class LifecycleTests(unittest.TestCase):
             extra += f'\n[logging]\nfile="{self.xray_log}"'
         self.start(
             extra=extra,
-            disabled=f'[[upstream]]\nname="xray-backup"\ntype="xray"\ninterface="tun3"\nconfig_path="{self.root}/xray.json"\nhealth_check_interval=1\nhealth_check_timeout=1',
+            extra_upstreams=f'[[upstream]]\nname="xray-backup"\ntype="xray"\ninterface="tun3"\nconfig_path="{self.root}/xray.json"\nhealth_check_interval=1\nhealth_check_timeout=1',
         )
 
     def xray_failures(self):
@@ -287,7 +315,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn('reason="no_output" output_truncated=false', self.xray_log.read_text())
         (self.root / "tun3-down").touch()
         (self.root / "xray-fail").unlink()
-        # Процесс запустился, но ping ещё не проходит: backoff продолжает расти.
+        # Процесс запустился, но HTTPS ещё не проходит. Backoff продолжает расти.
         self.wait_for(lambda: len(self.xray_failures()) == 2, timeout=15)
         self.assertIn('failures=2', self.xray_failures()[1])
         self.assertNotIn('upstream_recovery_succeeded', (self.root / "output").read_text())
@@ -300,6 +328,84 @@ class LifecycleTests(unittest.TestCase):
         failure = self.xray_failures()[2]
         self.assertIn('failures=1', failure)
         self.assertTrue(5_000 <= int(re.search(r'retry_ms=(\d+)', failure)[1]) <= 10_000)
+
+    def test_missing_xray_interface_prevents_probe_route(self):
+        (self.root / "tun3-missing").touch()
+        self.start(extra_upstreams=EXTERNAL_XRAY)
+        log = self.root / "output"
+        self.wait_for(lambda: "TUN-интерфейса Xray tun3" in log.read_text())
+        self.wait_for(lambda: self.selected("wg1"))
+        for cmd in self.commands():
+            self.assertNotIn("if!tun3", cmd)
+            if cmd[:3] == ["ip", "route", "replace"]:
+                self.assertNotIn("tun3", cmd)
+
+    def test_xray_https_failure_rejects_locally_responsive_tun(self):
+        for marker in ("wg1-down", "wg2-down", "tun3-down"):
+            (self.root / marker).touch()
+        self.start(extra_upstreams=EXTERNAL_XRAY, extra='[logging]\nlevel="debug"')
+        log = self.root / "output"
+        self.wait_for(lambda: 'event="direct_fallback_enabled"' in log.read_text())
+        self.assertFalse(self.selected("tun3"))
+        commands = self.commands()
+        probe = next(c for c in commands if c[0] == "curl" and "if!tun3" in c)
+        self.assertEqual(probe[-1], "https://check.invalid/private?token=hidden")
+        self.assertEqual(probe[probe.index("--max-time") + 1], "2")
+        self.assertIn("--head", probe)
+        self.assertIn("--ipv4", probe)
+        self.assertEqual(probe[probe.index("--noproxy") + 1], "*")
+        self.assertFalse(any(c[0] == "xray" or c[:3] == ["ping", "-I", "tun3"] for c in commands))
+        self.assertNotIn("private", log.read_text())
+        self.assertNotIn("token=hidden", log.read_text())
+
+    def test_xray_switch_verified_over_https_then_active_failure(self):
+        (self.root / "wg2-down").touch()
+        self.start(extra_upstreams=EXTERNAL_XRAY, nat=True)
+        log = self.root / "output"
+        self.wait_for(lambda: self.selected("wg1"))
+        (self.root / "wg1-down").touch()
+        self.wait_for(lambda: 'to="external" action="switch" verification="post_activation_https"' in log.read_text())
+        commands = self.commands()
+        route = next(i for i, c in enumerate(commands) if c[0:6] == ["ip", "route", "replace", "default", "dev", "tun3"] and "100" in c)
+        for section in (commands[:route], commands[route+1:]):
+            self.assertTrue(any(c[0] == "curl" and "if!tun3" in c for c in section))
+        (self.root / "wg2-down").unlink()
+        (self.root / "tun3-down").touch()
+        self.wait_for(lambda: 'from="external" to="backup" action="switch" verification="post_activation_ping"' in log.read_text())
+        self.assertNotIn("token=hidden", log.read_text())
+
+    def test_xray_https_postcheck_rolls_back_route_and_nat(self):
+        (self.root / "wg2-down").touch()
+        (self.root / "tun3-after-nat").write_text("fail")
+        self.start(extra_upstreams=EXTERNAL_XRAY, nat=True)
+        log = self.root / "output"
+        self.wait_for(lambda: 'event="vpn_activated"' in log.read_text())
+        (self.root / "wg1-down").touch()
+        self.wait_for(lambda: 'event="direct_fallback_enabled"' in log.read_text())
+        self.assertIn('verification="post_activation_https"', log.read_text())
+        self.assertIn('HTTP 503', log.read_text())
+        self.assertNotIn('event="vpn_activated" upstream=external', log.read_text())
+        commands = self.commands()
+        routes = [c[5] for c in commands if c[:5] == ["ip", "route", "replace", "default", "dev"] and "100" in c]
+        nat = [c[c.index("-o") + 1] for c in commands if c[0] == "iptables" and "-A" in c and "MASQUERADE" in c]
+        self.assertEqual(routes[:3], ["wg1", "tun3", "wg1"])
+        self.assertEqual(nat, ["wg1", "tun3", "wg1", "eth0"])
+
+    def test_xray_background_probe_uses_legacy_ip_even_without_extra_https(self):
+        xray = EXTERNAL_XRAY.replace("https://check.invalid/private?token=hidden", "1.1.1.1")
+        self.start(extra_upstreams=xray, extra='[monitoring]\nenabled=true\nhealth_interval=1\nhealth_probe_count=1\nhttps_enabled=false\n[monitoring.selector]\nenabled=true\n[logging]\nlevel="debug"')
+        log = self.root / "output"
+        self.wait_for(lambda: re.search(r'upstream_score.*vpn=external.*reachable=Some\(true\)', log.read_text()))
+        (self.root / "tun3-down").touch()
+        self.wait_for(lambda: re.search(r'upstream_score.*vpn=external.*reachable=Some\(false\)', log.read_text()))
+        commands = self.commands()
+        self.assertTrue(any(c[0] == "curl" and "if!tun3" in c and c[-1] == "https://1.1.1.1" for c in commands))
+        self.assertFalse(any(c[:3] == ["ping", "-I", "tun3"] for c in commands))
+        self.assertFalse(self.selected("tun3"))
+        for line in log.read_text().splitlines():
+            if "upstream_score" in line and "vpn=external" in line:
+                for field in ("final_score", "ewma_rtt_ms", "ewma_loss_pct", "ewma_jitter_ms"):
+                    self.assertIn(field + "=None", line)
 
     def test_active_probed_last_without_mixing_up_results(self):
         (self.root / "wg2-down").touch()
@@ -417,7 +523,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(any(c[:3] == ["ping", "-I", "wg1"] for c in commands[nat[-1] + 1:]))
 
     def test_failed_post_ping_rolls_back_then_tries_next_candidate(self):
-        self.start(nat=True, disabled='[[upstream]]\nname="third"\ntype="wireguard"\ninterface="wg3"')
+        self.start(nat=True, extra_upstreams='[[upstream]]\nname="third"\ntype="wireguard"\ninterface="wg3"')
         log = self.root / "output"
         self.wait_for(lambda: 'event="vpn_activated"' in log.read_text())
         (self.root / "wg2-after-nat").write_text("fail")
@@ -539,7 +645,8 @@ class LifecycleTests(unittest.TestCase):
         output = (self.root / "output").read_text()
         self.assertIn('event="direct_fallback_enabled"', output)
         self.assertNotIn('event="vpn_activated"', output)
-        self.assertNotIn('selector: начальный выбор', output)
+        self.assertNotIn("vpn_switch_requested", output)
+        self.assertNotIn('event="vpn_switch_verified"', output)
         for line in output.splitlines():
             if 'event="upstream_score"' in line:
                 self.assertIn('state=HEALTHY', line)
@@ -618,7 +725,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(self.selected("wg2"))
 
     def test_route_error_tries_backup_and_cleans_managed_server(self):
-        (self.root / "server-down").touch()
+        (self.root / "wg0-missing").touch()
         (self.root / "fail-command").write_text("ip route replace default dev wg1 table 100")
         self.start(server=f'type="amneziawg"\nconfig_path="{self.root}/wg0.conf"')
         self.wait_for(lambda: self.selected("wg2"))
@@ -714,7 +821,7 @@ class LifecycleTests(unittest.TestCase):
         self.wait_for(lambda: "direct_fallback_enabled" in (self.root / "output").read_text())
 
     def test_disabled_upstream_never_runs_or_gets_routes_or_probes(self):
-        self.start(extra='[monitoring]\nenabled=true\nhealth_probe_count=1\nhttps_enabled=false\n[speed_test]\nenabled=true\ninterval=1', disabled='[[upstream]]\nname="disabled"\ntype="wireguard"\ninterface="wg9"\nconfig_path="/not-found/wg9.conf"\nenabled=false')
+        self.start(extra='[monitoring]\nenabled=true\nhealth_probe_count=1\nhttps_enabled=false\n[speed_test]\nenabled=true\ninterval=1', extra_upstreams='[[upstream]]\nname="disabled"\ntype="wireguard"\ninterface="wg9"\nconfig_path="/not-found/wg9.conf"\nenabled=false')
         self.wait_for(lambda: any(c[0] == "curl" and "if!wg2" in c for c in self.commands()))
         self.process.terminate()
         self.assertEqual(self.process.wait(timeout=5), 0)
@@ -754,25 +861,36 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(any(c[0].endswith("quick") for c in self.commands()))
 
     def test_existing_down_upstream_is_restored_without_quick(self):
-        original = globals()["CONFIG"]
-        globals()["CONFIG"] = CONFIG.replace('interface = "wg1"', f'interface = "wg1"\nconfig_path = "{self.root}/wg1.conf"')
-        try:
-            (self.root / "wg1-link-down").touch()
-            self.start()
-            self.wait_for(lambda: self.selected("wg1"))
-            self.assertIn(["ip", "link", "set", "dev", "wg1", "up"], self.commands())
-            self.assertFalse(any(c[0].endswith("quick") for c in self.commands()))
-        finally:
-            globals()["CONFIG"] = original
+        (self.root / "wg1-link-down").touch()
+        self.start(managed="wg1")
+        self.wait_for(lambda: self.selected("wg1"))
+        self.assertIn(["ip", "link", "set", "dev", "wg1", "up"], self.commands())
+        self.assertFalse(any(c[0].endswith("quick") for c in self.commands()))
+
+    def test_managed_amnezia_uses_its_own_quick_and_health_settings(self):
+        for marker in ("wg1-down", "wg2-down", "awg3-missing"):
+            (self.root / marker).touch()
+        self.start(managed="awg3", extra_upstreams="""
+[[upstream]]
+name = "reserve"
+type = "amneziawg"
+interface = "awg3"
+health_check_target = "192.0.2.3"
+health_check_timeout = 4
+""")
+        self.wait_for(lambda: self.selected("awg3"))
+        self.process.terminate()
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        commands = self.commands()
+        self.assertIn(["ping", "-I", "awg3", "-c", "1", "-W", "4", "192.0.2.3"], commands)
+        for action in ("up", "down"):
+            self.assertEqual(commands.count(["awg-quick", action, str(self.root / "awg3.conf")]), 1)
 
     def start_slow_recovery(self):
         extra_fake = r'''
-if name == "ip" and args[:3] == ["link", "show", "wg2"] and (root / "backup-missing").exists():
-    print('Device "wg2" does not exist.', file=sys.stderr)
-    sys.exit(1)
 if name == "wg-quick" and args[0] == "up":
     import subprocess
-    (root / "backup-missing").unlink(missing_ok=True)
+    (root / "wg2-missing").unlink(missing_ok=True)
     (root / "up-started").touch()
     subprocess.Popen([sys.executable, "-c", "import time,pathlib; time.sleep(4); pathlib.Path(" + repr(str(root / "descendant-completed")) + ").touch()"])
     time.sleep(4)
@@ -781,17 +899,15 @@ if name == "wg-quick" and args[0] == "down":
     (root / "down-completed").touch()
 '''
         fake = FAKE.replace('if name == "ip":', extra_fake + '\nif name == "ip":', 1)
-        for tool in ("ip", "wg-quick"):
-            (self.root / tool).write_text("#!" + sys.executable + "\n" + fake)
-        original = globals()["CONFIG"]
-        globals()["CONFIG"] = CONFIG.replace('interface = "wg2"', f'interface = "wg2"\nconfig_path = "{self.root}/wg2.conf"')
-        try:
-            self.start(extra='[monitoring]\nenabled=true\nhealth_interval=1\nhealth_probe_count=1\nhttps_enabled=false', disabled='[[upstream]]\nname="third"\ntype="wireguard"\ninterface="wg3"\nhealth_check_interval=1\nfailover_threshold=1')
-        finally:
-            globals()["CONFIG"] = original
+        (self.root / "wg-quick").write_text("#!" + sys.executable + "\n" + fake)
+        self.start(
+            managed="wg2",
+            extra='[monitoring]\nenabled=true\nhealth_interval=1\nhealth_probe_count=1\nhttps_enabled=false',
+            extra_upstreams='[[upstream]]\nname="third"\ntype="wireguard"\ninterface="wg3"\nhealth_check_interval=1\nfailover_threshold=1',
+        )
         self.wait_for(lambda: self.selected("wg1"))
         (self.root / "wg2-down").touch()
-        (self.root / "backup-missing").touch()
+        (self.root / "wg2-missing").touch()
         self.wait_for(lambda: (self.root / "up-started").exists())
 
     def test_shutdown_cancels_recovery_and_cleans_partial_interface(self):
@@ -881,7 +997,7 @@ if name == "ip":''', 1)
         self.assertFalse(any(c[0].endswith("quick") for c in self.commands()))
 
     def test_failed_quick_does_not_remove_foreign_interface_or_log_hooks(self):
-        (self.root / "server-down").touch()
+        (self.root / "wg0-missing").touch()
         (self.root / "quick-conflict").touch()
         self.start(server=f'config_path="{self.root}/wg0.conf"')
         self.assertNotEqual(self.process.wait(timeout=5), 0)
@@ -889,6 +1005,33 @@ if name == "ip":''', 1)
         self.assertIn("already exists", output)
         self.assertNotIn("hook-token", output)
         self.assertFalse(any(c[:2] == ["wg-quick", "down"] for c in self.commands()))
+
+    def test_quick_reports_resolution_errors_without_leaking_endpoints_or_hooks(self):
+        (self.root / "wg0-missing").touch()
+        unknown = "Name or service not known"
+        temporary = "Temporary failure in name resolution"
+        generic = "Configuration parsing error"
+        for protocol, diagnostic, expected in [
+            ("wireguard", unknown, unknown),
+            ("wireguard", temporary, temporary),
+            ("amneziawg", "Name does not resolve", unknown),
+            ("amneziawg", "Try again", temporary),
+            ("wireguard", "Invalid key", generic),
+        ]:
+            with self.subTest(diagnostic=diagnostic):
+                (self.root / "quick-stderr").write_text(
+                    "[#] echo Try again hook-token\n"
+                    "Try again: `private.example:51820'. Trying again in 1.00 seconds...\n"
+                    f"{diagnostic}: `private.example:51820'\n{generic}\n"
+                )
+                self.log.seek(0)
+                self.log.truncate()
+                self.start(server=f'type="{protocol}"\nconfig_path="{self.root}/wg0.conf"')
+                self.assertNotEqual(self.process.wait(timeout=5), 0)
+                output = (self.root / "output").read_text()
+                self.assertIn(expected, output)
+                self.assertNotIn("private.example", output)
+                self.assertNotIn("hook-token", output)
 
     def test_peer_command_error_is_reported(self):
         (self.root / "fail-command").write_text("wg show wg0 latest-handshakes")
@@ -951,7 +1094,7 @@ if name == "ip":''', 1)
 
     def test_occupied_probe_table_stops_before_network_changes(self):
         (self.root / "occupied-102").touch()
-        (self.root / "server-down").touch()
+        (self.root / "wg0-missing").touch()
         self.start(server=f'config_path="{self.root}/wg0.conf"')
         self.assertNotEqual(self.process.wait(timeout=5), 0)
         self.assertIn("102", (self.root / "output").read_text())

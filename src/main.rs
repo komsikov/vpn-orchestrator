@@ -1,6 +1,6 @@
 //! # vpn-orchestrator
 //!
-//! VPN-оркестратор: принимает WireGuard-клиентов на серверном интерфейсе
+//! VPN-оркестратор принимает клиентов WireGuard и AmneziaWG
 //! и маршрутизирует их трафик через активный upstream VPN с автоматическим
 //! failover при недоступности.
 //!
@@ -11,12 +11,12 @@
 //! ```
 //!
 //! - [`config`] — парсинг и валидация TOML-конфига
-//! - [`server`] — серверный WireGuard-интерфейс
+//! - [`server`] — серверный интерфейс WG/AWG
 //! - [`upstream`] — upstream-подключения и failover
 //! - [`routing`] — policy routing (ip rule, ip route)
 //! - [`nat`] — NAT/FORWARD (nftables / iptables)
-//! - [`util`] — хелперы (ping, проверка интерфейса, speed test)
-//! - [`monitor`] — мониторинг VPN: multi-target probes, EWMA, состояния
+//! - [`util`] — сетевые команды, проверка интерфейса и управление WG/AWG
+//! - [`monitor`] — пробы доступности и скорости, выбор по качеству и метрики
 
 mod config;
 mod monitor;
@@ -127,16 +127,12 @@ async fn main() -> Result<()> {
             .await;
     });
 
-    // Prometheus metrics endpoint (если включён в [monitoring]).
-    let prometheus = if upstreams.prometheus_enabled() {
-        let port = upstreams.prometheus_port();
-        let shared = upstreams.shared_metrics();
-        Some(tokio::spawn(async move {
-            monitor::serve_prometheus(shared, port).await;
-        }))
-    } else {
-        None
-    };
+    let prometheus = upstreams.shared_metrics().map(|shared| {
+        tokio::spawn(monitor::serve_prometheus(
+            shared,
+            config.monitoring.prometheus_port,
+        ))
+    });
 
     // Выбор первого выхода прерывается по сигналу так же, как обычный failover.
     let run = async {
@@ -146,13 +142,14 @@ async fn main() -> Result<()> {
             "сервис запущен"
         );
 
+        let enabled = config.enabled_upstreams().count();
         info!(
             server = %config.server.interface,
             server_port = config.server.listen_port,
             subnet = %config.server.subnet,
             route_table = config.routing.route_table,
-            upstreams_enabled = config.upstream.iter().filter(|u| u.enabled).count(),
-            upstreams_disabled = config.upstream.iter().filter(|u| !u.enabled).count(),
+            upstreams_enabled = enabled,
+            upstreams_disabled = config.upstream.len() - enabled,
             "vpn-orchestrator запущен"
         );
 

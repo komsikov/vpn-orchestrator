@@ -35,7 +35,7 @@ docker pull donakan/vpn-orchestrator:sha-ad1bfda
 
 ### Установка на Linux
 
-Нужны Rust с Cargo для сборки, права на управление сетью для запуска, `iproute2` с поддержкой `ip -N` и `ip rule ... protocol`, `ping` и при включённом NAT — `nft` или `iptables`. Для HTTPS и загрузочных проб установите `curl`. Для используемых протоколов подготовьте утилиты из таблицы ниже, поддержку WG/AWG в ядре хоста и `/dev/net/tun` для Xray.
+Нужны Rust с Cargo для сборки, права на управление сетью для запуска, `iproute2` с поддержкой `ip -N` и `ip rule ... protocol`, `ping` и при включённом NAT — `nft` или `iptables`. Для Xray, HTTPS-проб и замеров скорости установите `curl` и корневые сертификаты. Для используемых протоколов подготовьте утилиты из таблицы ниже, поддержку WG/AWG в ядре хоста и `/dev/net/tun` для Xray.
 
 ```bash
 cargo build --release --locked
@@ -72,6 +72,6 @@ sudo /usr/local/bin/vpn-orchestrator -c /etc/vpn-orchestrator/config.toml
 | --- | --- | --- |
 | `wireguard` | `wg`, `wg-quick` | `wgX` |
 | `amneziawg` | `awg`, `awg-quick` | `awgX` |
-| `xray` | `xray` | `tunX` |
+| [Xray / 3x-ui](docs/configuration.md#xray-и-3x-ui) | `xray`, `curl` и корневые сертификаты | `tunX` |
 
 Сервис поддерживает только IPv4. При указании IPv6-подсети проверка конфигурации завершится ошибкой.

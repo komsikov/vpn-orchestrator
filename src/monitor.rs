@@ -28,21 +28,13 @@ pub struct MonitoringConfig {
     pub https_timeout: u64,
     pub ewma_alpha: f64,
     pub history_size: usize,
-    #[serde(default)]
     pub scoring: ScoringConfig,
-    #[serde(default)]
     pub selector: SelectorConfig,
-    #[serde(default)]
     pub prometheus_enabled: bool,
-    #[serde(default = "default_prometheus_port")]
     pub prometheus_port: u16,
-    #[serde(default)]
     pub quality_enabled: bool,
-    #[serde(default = "default_quality_url")]
     pub quality_url: String,
-    #[serde(default = "default_quality_interval")]
     pub quality_interval: u64,
-    #[serde(default = "default_quality_timeout")]
     pub quality_timeout: u64,
 }
 
@@ -63,11 +55,11 @@ impl Default for MonitoringConfig {
             scoring: ScoringConfig::default(),
             selector: SelectorConfig::default(),
             prometheus_enabled: false,
-            prometheus_port: default_prometheus_port(),
+            prometheus_port: 9099,
             quality_enabled: false,
-            quality_url: default_quality_url(),
-            quality_interval: default_quality_interval(),
-            quality_timeout: default_quality_timeout(),
+            quality_url: "https://speed.cloudflare.com/__down?bytes=5000000".to_string(),
+            quality_interval: 300,
+            quality_timeout: 30,
         }
     }
 }
@@ -126,19 +118,6 @@ impl Default for SelectorConfig {
             cooldown_secs: 300,
         }
     }
-}
-
-fn default_prometheus_port() -> u16 {
-    9099
-}
-fn default_quality_url() -> String {
-    "https://speed.cloudflare.com/__down?bytes=5000000".to_string()
-}
-fn default_quality_interval() -> u64 {
-    300
-}
-fn default_quality_timeout() -> u64 {
-    30
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -218,7 +197,7 @@ pub type SharedMetrics = Arc<Mutex<MetricsSnapshot>>;
 
 pub(crate) struct HealthProbeOutcome {
     vpn_index: usize,
-    results: Vec<(Instant, Result<IcmpResult>)>,
+    results: Vec<HealthSample>,
 }
 
 struct IcmpResult {
@@ -238,21 +217,11 @@ impl IcmpResult {
     }
 }
 
-pub(crate) struct HttpsResult {
-    pub(crate) success: bool,
-    pub(crate) error: Option<String>,
-}
-
 pub(crate) struct HttpsProbeOutcome {
     vpn_index: usize,
     target: String,
     timestamp: Instant,
-    result: Result<HttpsResult>,
-}
-
-pub(crate) struct QualityResult {
-    pub(crate) success: bool,
-    pub(crate) mbps: f64,
+    result: Result<()>,
 }
 
 struct HealthSample {
@@ -263,16 +232,90 @@ struct HealthSample {
     jitter_ms: Option<f64>,
 }
 
-struct HttpsSample {
+impl HealthSample {
+    fn availability(success: bool) -> Self {
+        Self {
+            timestamp: Instant::now(),
+            success,
+            rtt_ms: None,
+            loss_pct: None,
+            jitter_ms: None,
+        }
+    }
+
+    fn from_icmp(interface: &str, target: &str, probe: Result<IcmpResult>) -> Self {
+        let result = match probe {
+            Ok(result) => result,
+            Err(error) => {
+                debug!(interface, target, error = %format!("{error:#}"), "health probe error");
+                return Self::availability(false);
+            }
+        };
+        let rtt_ms = result.mean_rtt();
+        if !result.success || result.loss_pct > 5.0 {
+            debug!(
+                interface,
+                target,
+                success = result.success,
+                loss_pct = result.loss_pct,
+                ?rtt_ms,
+                jitter_ms = result.jitter_ms,
+                "health probe anomaly"
+            );
+        }
+        Self {
+            rtt_ms,
+            loss_pct: Some(result.loss_pct),
+            jitter_ms: Some(result.jitter_ms),
+            ..Self::availability(result.success)
+        }
+    }
+}
+
+struct ProbeSample {
     timestamp: Instant,
     success: bool,
 }
 
-pub(crate) struct VpnMetrics {
+fn record_sample(
+    history: &mut VecDeque<ProbeSample>,
+    timestamp: Instant,
+    success: bool,
+    limit: usize,
+) {
+    history.push_back(ProbeSample { timestamp, success });
+    while history.len() > limit {
+        history.pop_front();
+    }
+}
+
+fn success_ratio(history: &VecDeque<ProbeSample>, window_secs: u64) -> Option<f64> {
+    let now = Instant::now();
+    let window = Duration::from_secs(window_secs);
+    let mut total = 0usize;
+    let mut successes = 0usize;
+    for sample in history {
+        if now.duration_since(sample.timestamp) <= window {
+            total += 1;
+            successes += usize::from(sample.success);
+        }
+    }
+    (total > 0).then(|| successes as f64 / total as f64)
+}
+
+fn update_ewma(average: &mut Option<f64>, value: f64, alpha: f64) {
+    *average = Some(match *average {
+        Some(prev) => value * alpha + prev * (1.0 - alpha),
+        None => value,
+    });
+}
+
+struct VpnMetrics {
+    xray_health_url: Option<String>,
     interface: String,
     name: String,
-    health_samples: VecDeque<HealthSample>,
-    https_samples: VecDeque<HttpsSample>,
+    health_samples: VecDeque<ProbeSample>,
+    https_samples: VecDeque<ProbeSample>,
     ewma_rtt: Option<f64>,
     ewma_loss: Option<f64>,
     ewma_jitter: Option<f64>,
@@ -283,12 +326,12 @@ pub(crate) struct VpnMetrics {
     probed_at: Option<Instant>,
     reachable: Option<bool>,
     last_https_failed: Option<usize>,
-    prev_state: VpnState,
 }
 
 impl VpnMetrics {
     fn new(interface: &str, name: &str, history_size: usize) -> Self {
         Self {
+            xray_health_url: None,
             interface: interface.to_string(),
             name: name.to_string(),
             health_samples: VecDeque::with_capacity(history_size.min(1024)),
@@ -303,67 +346,42 @@ impl VpnMetrics {
             probed_at: None,
             reachable: None,
             last_https_failed: None,
-            prev_state: VpnState::Unknown,
         }
     }
 
     fn add_health_sample(&mut self, sample: HealthSample, alpha: f64, history_size: usize) {
         if sample.success {
             if let Some(rtt) = sample.rtt_ms {
-                self.ewma_rtt = Some(match self.ewma_rtt {
-                    Some(prev) => rtt * alpha + prev * (1.0 - alpha),
-                    None => rtt,
-                });
+                update_ewma(&mut self.ewma_rtt, rtt, alpha);
             }
             if let Some(loss) = sample.loss_pct {
-                self.ewma_loss = Some(match self.ewma_loss {
-                    Some(prev) => loss * alpha + prev * (1.0 - alpha),
-                    None => loss,
-                });
+                update_ewma(&mut self.ewma_loss, loss, alpha);
             }
             if let Some(jitter) = sample.jitter_ms {
-                self.ewma_jitter = Some(match self.ewma_jitter {
-                    Some(prev) => jitter * alpha + prev * (1.0 - alpha),
-                    None => jitter,
-                });
+                update_ewma(&mut self.ewma_jitter, jitter, alpha);
             }
-        } else {
-            self.ewma_loss = Some(match self.ewma_loss {
-                Some(prev) => 100.0 * alpha + prev * (1.0 - alpha),
-                None => 100.0,
-            });
+        } else if self.xray_health_url.is_none() {
+            update_ewma(&mut self.ewma_loss, 100.0, alpha);
         }
 
-        self.health_samples.push_back(sample);
-        while self.health_samples.len() > history_size {
-            self.health_samples.pop_front();
-        }
-    }
-
-    fn add_https_sample(&mut self, sample: HttpsSample, history_size: usize) {
-        self.https_samples.push_back(sample);
-        while self.https_samples.len() > history_size {
-            self.https_samples.pop_front();
-        }
+        // Для расчёта доступности достаточно времени и результата пробы.
+        record_sample(
+            &mut self.health_samples,
+            sample.timestamp,
+            sample.success,
+            history_size,
+        );
     }
 
     fn availability(&self, window_secs: u64) -> f64 {
-        let cutoff = Instant::now() - Duration::from_secs(window_secs);
-        let recent: Vec<_> = self
-            .health_samples
-            .iter()
-            .filter(|s| s.timestamp >= cutoff)
-            .collect();
-        if recent.is_empty() {
-            return 0.0;
-        }
-        let successes = recent.iter().filter(|s| s.success).count();
-        successes as f64 / recent.len() as f64
+        success_ratio(&self.health_samples, window_secs).unwrap_or_default()
+    }
+
+    fn https_ratio(&self) -> Option<f64> {
+        success_ratio(&self.https_samples, 300)
     }
 
     fn update_state(&mut self, total_targets: usize, failed_targets: usize, sc: &ScoringConfig) {
-        self.prev_state = self.state;
-        self.probed_at = Some(Instant::now());
         self.reachable = Some(failed_targets < total_targets);
         self.consecutive_failures = if failed_targets >= total_targets {
             self.consecutive_failures.saturating_add(1)
@@ -387,11 +405,10 @@ impl VpnMetrics {
         }
     }
 
-    fn state_changed(&self) -> bool {
-        self.state != self.prev_state
-    }
-
     fn compute_final_score(&self, sc: &ScoringConfig) -> Option<f64> {
+        if self.xray_health_url.is_some() {
+            return None;
+        }
         if self.reachable == Some(false) {
             return Some(0.0);
         }
@@ -404,7 +421,9 @@ impl VpnMetrics {
     }
 
     fn compute_score(&self, sc: &ScoringConfig) -> Option<f64> {
-        if self.health_samples.is_empty() {
+        // HTTPS не измеряет ICMP RTT, потери или jitter. Сравнение по этому
+        // баллу возможно только между выходами с реальными ICMP-пробами.
+        if self.xray_health_url.is_some() || self.health_samples.is_empty() {
             return None;
         }
         let avail_5m = self.availability(300);
@@ -425,7 +444,7 @@ impl VpnMetrics {
             .map(|jitter| (100.0 * (1.0 - jitter / sc.jitter_max_ms)).clamp(0.0, 100.0))
             .unwrap_or(0.0);
 
-        let http = https_ratio(self);
+        let http = self.https_ratio();
         let http_weight = if http.is_some() { sc.http_weight } else { 0.0 };
         let weight = sc.availability_weight
             + sc.latency_weight
@@ -543,13 +562,15 @@ async fn icmp_probe(
     Ok(parse_ping_output(&String::from_utf8_lossy(&output.stdout)))
 }
 
-pub(crate) async fn https_probe(
+async fn run_curl_probe(
     interface: &str,
     url: &str,
     timeout_secs: u64,
-) -> Result<HttpsResult> {
+    mode: &str,
+    write_out: &str,
+) -> Result<std::process::Output> {
     let timeout_str = timeout_secs.to_string();
-    let output = command_output_with_timeout(
+    command_output_with_timeout(
         Command::new("curl").args([
             "--disable",
             "--globoff",
@@ -558,12 +579,12 @@ pub(crate) async fn https_probe(
             "*",
             "--interface",
             &format!("if!{interface}"),
-            "--head",
+            mode,
             "-sS",
             "-o",
             "/dev/null",
             "-w",
-            "%{http_code}",
+            write_out,
             "--max-time",
             &timeout_str,
             url,
@@ -572,25 +593,21 @@ pub(crate) async fn https_probe(
         Duration::from_secs(timeout_secs.saturating_add(1)),
     )
     .await
-    .with_context(|| format!("curl https probe via {interface}"))?;
+}
+
+pub(crate) async fn https_probe(interface: &str, url: &str, timeout_secs: u64) -> Result<()> {
+    let output = run_curl_probe(interface, url, timeout_secs, "--head", "%{http_code}")
+        .await
+        .with_context(|| format!("curl https probe via {interface}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let status_code = stdout.trim().parse::<u16>().ok();
     // 4xx подтверждает, что DNS, TLS и маршрут до сервиса работают. Такие ответы
     // типичны для URL, требующих браузерной сессии (например, ChatGPT), и не
     // означают недоступность VPN.
-    let success =
-        output.status.success() && status_code.is_some_and(|code| (200..500).contains(&code));
-    let error = (!success).then(|| {
-        if output.status.success() {
-            status_code.map_or_else(
-                || "некорректный HTTP-код".into(),
-                |code| format!("HTTP {code}"),
-            )
-        } else {
-            curl_failure(output.status)
-        }
-    });
-    Ok(HttpsResult { success, error })
+    anyhow::ensure!(output.status.success(), curl_failure(output.status));
+    let code = status_code.context("некорректный HTTP-код")?;
+    anyhow::ensure!((200..500).contains(&code), "HTTP {code}");
+    Ok(())
 }
 
 // stderr curl может содержать URL с паролем, токеном или подписанным путём.
@@ -607,36 +624,11 @@ fn curl_failure(status: std::process::ExitStatus) -> String {
     format!("curl завершился с {status}, {reason}")
 }
 
-pub(crate) async fn quality_probe(
-    interface: &str,
-    url: &str,
-    timeout_secs: u64,
-) -> Result<QualityResult> {
-    let timeout_str = timeout_secs.to_string();
-    let output = command_output_with_timeout(
-        Command::new("curl").args([
-            "--disable",
-            "--globoff",
-            "--ipv4",
-            "--noproxy",
-            "*",
-            "--interface",
-            &format!("if!{interface}"),
-            "--fail",
-            "-sS",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}\n%{size_download}\n%{speed_download}\n%{content_type}\n%{remote_ip}\n%{time_namelookup}\n%{time_connect}\n%{time_appconnect}\n%{time_starttransfer}\n%{time_total}",
-            "--max-time",
-            &timeout_str,
-            url,
-        ]),
-        None,
-        Duration::from_secs(timeout_secs.saturating_add(1)),
-    )
-    .await
-    .with_context(|| format!("quality probe via {interface}"))?;
+pub(crate) async fn download_mbps(interface: &str, url: &str, timeout_secs: u64) -> Result<f64> {
+    const STATS: &str = "%{http_code}\n%{size_download}\n%{speed_download}\n%{content_type}\n%{remote_ip}\n%{time_namelookup}\n%{time_connect}\n%{time_appconnect}\n%{time_starttransfer}\n%{time_total}";
+    let output = run_curl_probe(interface, url, timeout_secs, "--fail", STATS)
+        .await
+        .with_context(|| format!("quality probe via {interface}"))?;
     let summary = String::from_utf8_lossy(&output.stdout);
     let fields: Vec<_> = summary.lines().collect();
     let field = |index| fields.get(index).copied().unwrap_or("");
@@ -647,10 +639,10 @@ pub(crate) async fn quality_probe(
         total_secs = field(9), exit_status = %output.status,
         "download probe diagnostics");
     anyhow::ensure!(output.status.success(), curl_failure(output.status));
-    parse_quality_output(&summary)
+    parse_download_mbps(&summary)
 }
 
-fn parse_quality_output(output: &str) -> Result<QualityResult> {
+fn parse_download_mbps(output: &str) -> Result<f64> {
     let mut fields = output.lines();
     let code: u16 = fields.next().context("missing HTTP status")?.parse()?;
     let bytes: u64 = fields.next().context("missing download size")?.parse()?;
@@ -671,10 +663,7 @@ fn parse_quality_output(output: &str) -> Result<QualityResult> {
         speed.is_finite() && speed > 0.0,
         "некорректная скорость загрузки"
     );
-    Ok(QualityResult {
-        success: true,
-        mbps: speed * 8.0 / 1_000_000.0,
-    })
+    Ok(speed * 8.0 / 1_000_000.0)
 }
 
 pub(crate) struct Selector {
@@ -742,23 +731,7 @@ impl Selector {
             return None;
         }
 
-        if self.active.is_none() {
-            if let Some(&(best_i, best_name, best_score, _)) = scores
-                .iter()
-                .filter(|(_, _, _, s)| *s != VpnState::Unhealthy)
-                .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
-            {
-                self.active = Some(best_i);
-                self.active_since = Some(Instant::now());
-                info!(
-                    selected = best_name,
-                    score = format!("{:.1}", best_score),
-                    "selector: начальный выбор"
-                );
-            }
-            return None;
-        }
-
+        // Первый выход задаёт менеджер только после успешной активации.
         let active_idx = self.active?;
         let Some(&(_, active_name, active_score, state)) =
             scores.iter().find(|(i, _, _, _)| *i == active_idx)
@@ -902,7 +875,6 @@ impl Selector {
 
 pub(crate) struct Monitor {
     config: MonitoringConfig,
-    scoring_config: ScoringConfig,
     metrics: Vec<VpnMetrics>,
     selector: Selector,
     backups_unreachable: bool,
@@ -911,17 +883,14 @@ pub(crate) struct Monitor {
 impl Monitor {
     pub(crate) fn new(config: &Config) -> Self {
         let metrics = config
-            .upstream
-            .iter()
-            .filter(|u| u.enabled)
-            .map(|u| VpnMetrics::new(&u.interface, &u.name, config.monitoring.history_size))
+            .enabled_upstreams()
+            .map(|u| VpnMetrics {
+                xray_health_url: u.xray_health_url(),
+                ..VpnMetrics::new(&u.interface, &u.name, config.monitoring.history_size)
+            })
             .collect();
         Self {
-            config: MonitoringConfig {
-                quality_enabled: config.monitoring.quality_enabled && !config.speed_test.enabled,
-                ..config.monitoring.clone()
-            },
-            scoring_config: config.monitoring.scoring.clone(),
+            config: config.monitoring.clone(),
             metrics,
             selector: Selector::new(config.monitoring.selector.clone()),
             backups_unreachable: false,
@@ -936,12 +905,6 @@ impl Monitor {
     }
     pub(crate) fn record_speed(&mut self, index: usize, speed: Option<f64>) {
         self.metrics[index].quality_mbps = speed;
-    }
-    pub(crate) fn prometheus_port(&self) -> u16 {
-        self.config.prometheus_port
-    }
-    pub(crate) fn prometheus_enabled(&self) -> bool {
-        self.config.prometheus_enabled
     }
     pub(crate) fn health_interval_secs(&self) -> u64 {
         self.config.health_interval
@@ -965,14 +928,14 @@ impl Monitor {
                 reachable: m.reachable,
                 probed_at: m.probed_at,
                 score: if self.config.selector.enabled {
-                    m.compute_final_score(&self.scoring_config)
+                    m.compute_final_score(&self.config.scoring)
                 } else {
                     None
                 },
                 ewma_rtt: m.ewma_rtt.filter(|_| m.reachable == Some(true)),
                 ewma_loss: m.ewma_loss,
                 ewma_jitter: m.ewma_jitter.filter(|_| m.reachable == Some(true)),
-                https_success_ratio: https_ratio(m),
+                https_success_ratio: m.https_ratio(),
                 quality_mbps: m.quality_mbps,
                 selected: Some(i) == active_idx,
             })
@@ -990,26 +953,38 @@ impl Monitor {
     pub(crate) fn start_health_probes(
         &self,
         active_idx: Option<usize>,
+        ready: &[bool],
     ) -> JoinHandle<Vec<HealthProbeOutcome>> {
         let mut interfaces: Vec<_> = self
             .metrics
             .iter()
-            .map(|m| m.interface.clone())
             .enumerate()
+            .map(|(i, m)| (i, m.interface.clone(), m.xray_health_url.clone(), ready[i]))
             .collect();
         // Результаты поступят вместе. Проверяем активный канал последним,
         // чтобы его оценка не устаревала за время ожидания резервов.
-        interfaces.sort_by_key(|(index, _)| Some(*index) == active_idx);
+        interfaces.sort_by_key(|(index, ..)| Some(*index) == active_idx);
         let targets = self.config.health_targets.clone();
         let count = self.config.health_probe_count;
         let timeout = self.config.health_timeout;
         tokio::spawn(async move {
             let mut outcomes = Vec::new();
-            for (vpn_index, interface) in interfaces {
+            for (vpn_index, interface, xray_url, ready) in interfaces {
                 let mut results = Vec::new();
-                for target in &targets {
-                    let result = icmp_probe(&interface, target, count, timeout).await;
-                    results.push((Instant::now(), result));
+                if let Some(url) = xray_url {
+                    let success = ready && https_probe(&interface, &url, timeout)
+                        .await
+                        .inspect_err(|error| {
+                            debug!(%interface, host = probe_host(&url), error = %format!("{error:#}"),
+                                "Xray health probe failed");
+                        })
+                        .is_ok();
+                    results.push(HealthSample::availability(success));
+                } else {
+                    for target in &targets {
+                        let probe = icmp_probe(&interface, target, count, timeout).await;
+                        results.push(HealthSample::from_icmp(&interface, target, probe));
+                    }
                 }
                 outcomes.push(HealthProbeOutcome { vpn_index, results });
             }
@@ -1022,85 +997,49 @@ impl Monitor {
         outcomes: Vec<HealthProbeOutcome>,
         active_idx: Option<usize>,
     ) -> Option<SwitchDecision> {
-        let targets = self.config.health_targets.clone();
         let alpha = self.config.ewma_alpha;
         let history_size = self.config.history_size;
-        let sc = self.scoring_config.clone();
+        let sc = &self.config.scoring;
 
         for outcome in outcomes {
             let index = outcome.vpn_index;
             let vpn = &mut self.metrics[index];
-            let completed_at = outcome.results.last().map(|(at, _)| *at);
+            let completed_at = outcome.results.last().map(|sample| sample.timestamp);
+            let total_targets = outcome.results.len();
             let mut failed_targets = 0;
-            for (target, (timestamp, result)) in targets.iter().zip(outcome.results) {
-                match result {
-                    Ok(result) => {
-                        let sample = HealthSample {
-                            timestamp,
-                            success: result.success,
-                            rtt_ms: result.mean_rtt(),
-                            loss_pct: Some(result.loss_pct),
-                            jitter_ms: Some(result.jitter_ms),
-                        };
-                        if !result.success || result.loss_pct > 5.0 {
-                            debug!(vpn = %vpn.name, interface = %vpn.interface, target = target,
-                                  success = result.success, loss_pct = format!("{:.1}", result.loss_pct),
-                                  rtt_ms = ?result.mean_rtt(), jitter_ms = result.jitter_ms,
-                                  "health probe anomaly");
-                        }
-                        vpn.add_health_sample(sample, alpha, history_size);
-                        if !result.success {
-                            failed_targets += 1;
-                        }
-                    }
-                    Err(e) => {
-                        debug!(vpn = %vpn.name, interface = %vpn.interface, target = target, error = %format!("{e:#}"), "health probe error");
-                        failed_targets += 1;
-                        vpn.add_health_sample(
-                            HealthSample {
-                                timestamp,
-                                success: false,
-                                rtt_ms: None,
-                                loss_pct: Some(100.0),
-                                jitter_ms: None,
-                            },
-                            alpha,
-                            history_size,
-                        );
-                    }
-                }
+            for sample in outcome.results {
+                failed_targets += usize::from(!sample.success);
+                vpn.add_health_sample(sample, alpha, history_size);
             }
 
-            let score = vpn.compute_score(&sc);
+            let score = vpn.compute_score(sc);
             if let Some(s) = score {
-                vpn.ewma_score = Some(match vpn.ewma_score {
-                    Some(prev) => s * alpha + prev * (1.0 - alpha),
-                    None => s,
-                });
+                update_ewma(&mut vpn.ewma_score, s, alpha);
             }
-            vpn.update_state(targets.len(), failed_targets, &sc);
+            let previous = vpn.state;
+            vpn.update_state(total_targets, failed_targets, sc);
             vpn.probed_at = completed_at;
 
             debug!(event = "upstream_score", vpn = %vpn.name, interface = %vpn.interface,
                    selected = active_idx == Some(index), state = %vpn.state,
-                   reachable = ?vpn.reachable, failed_targets, total_targets = targets.len(),
+                   reachable = ?vpn.reachable, failed_targets, total_targets,
                    raw_score = ?score, ewma_score = ?vpn.ewma_score,
-                   final_score = ?vpn.compute_final_score(&sc),
+                   final_score = ?vpn.compute_final_score(sc),
                    availability_5m = vpn.availability(300), availability_30m = vpn.availability(1800),
                    ewma_rtt_ms = ?vpn.ewma_rtt, ewma_loss_pct = ?vpn.ewma_loss,
-                   ewma_jitter_ms = ?vpn.ewma_jitter, https_success_ratio = ?https_ratio(vpn),
+                   ewma_jitter_ms = ?vpn.ewma_jitter, https_success_ratio = ?vpn.https_ratio(),
                    download_mbps = ?vpn.quality_mbps,
                    health_probe_age_secs = ?completed_at.map(|at| at.elapsed().as_secs_f64()),
                    https_probe_age_secs = ?vpn.https_samples.back().map(|s| s.timestamp.elapsed().as_secs_f64()),
                    "метрики и компоненты score upstream");
 
-            if vpn.state_changed() {
+            if vpn.state != previous {
                 if vpn.state == VpnState::Unhealthy {
                     warn!(event = "upstream_unhealthy", vpn = %vpn.name, reachable = vpn.reachable,
-                          failed_targets, total_targets = targets.len(), "VPN-пробы: upstream недоступен или качество ниже порога");
+                          failed_targets, total_targets, "VPN-пробы: upstream недоступен или качество ниже порога");
                 } else {
                     info!(event = "upstream_state_changed", vpn = %vpn.name,
-                          old_state = %vpn.prev_state, new_state = %vpn.state, "состояние upstream изменилось");
+                          old_state = %previous, new_state = %vpn.state, "состояние upstream изменилось");
                 }
             }
         }
@@ -1110,19 +1049,21 @@ impl Monitor {
             .metrics
             .iter()
             .enumerate()
+            .filter(|(_, m)| m.xray_health_url.is_none())
             .map(|(i, m)| {
                 let score = m
-                    .compute_final_score(&self.scoring_config)
+                    .compute_final_score(&self.config.scoring)
                     .unwrap_or(m.ewma_score.unwrap_or(0.0));
                 (i, m.name.as_str(), score, m.state)
             })
             .collect();
-        let summary = scores
-            .iter()
-            .map(|(_, name, score, state)| format!("{name}={score:.1}({state})"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        debug!(scores = %summary, "score upstream-ов за цикл мониторинга");
+        debug!(
+            scores = %scores.iter()
+                .map(|(_, name, score, state)| format!("{name}={score:.1}({state})"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            "score upstream-ов за цикл мониторинга"
+        );
         // Пока нет подтверждённого VPN, выходом управляет только восстановление.
         active_idx?;
         tracing::info_span!("selector", source = "health_score")
@@ -1142,7 +1083,7 @@ impl Monitor {
             if backups.any(|(_, vpn)| vpn.reachable == Some(true)) {
                 self.backups_unreachable = false;
                 info!(event = "vpn_backup_reachable", active = %self.metrics[active].name,
-                      "хотя бы один резервный upstream снова отвечает на ICMP");
+                      "хотя бы один резервный upstream снова доступен");
             }
         } else if self.metrics[active].reachable == Some(true)
             && backups.all(|(_, vpn)| vpn.consecutive_failures >= 2)
@@ -1150,13 +1091,13 @@ impl Monitor {
             self.backups_unreachable = true;
             warn!(event = "vpn_backups_unreachable", active = %self.metrics[active].name,
                   backups = self.metrics.len() - 1,
-                  "ни один резервный upstream не отвечает на ICMP два цикла подряд");
+                  "ни один резервный upstream не прошёл проверку два цикла подряд");
         }
     }
 
     pub(crate) fn start_https_probes(&self, ready: &[bool]) -> JoinHandle<Vec<HttpsProbeOutcome>> {
         const MAX_PARALLEL: usize = 16;
-        let targets = self.config.https_targets.clone();
+        let targets = &self.config.https_targets;
         let timeout = self.config.https_timeout;
         let requests = self
             .metrics
@@ -1206,32 +1147,17 @@ impl Monitor {
         for outcome in outcomes {
             let vpn = &mut self.metrics[outcome.vpn_index];
             completed[outcome.vpn_index] += 1;
-            match outcome.result {
-                Ok(result) => {
-                    if !result.success {
-                        failed[outcome.vpn_index] += 1;
-                        debug!(vpn = %vpn.name, interface = %vpn.interface, host = probe_host(&outcome.target), error = ?result.error, "https probe failed");
-                    }
-                    vpn.add_https_sample(
-                        HttpsSample {
-                            timestamp: outcome.timestamp,
-                            success: result.success,
-                        },
-                        history_size,
-                    );
-                }
-                Err(e) => {
-                    failed[outcome.vpn_index] += 1;
-                    debug!(vpn = %vpn.name, interface = %vpn.interface, host = probe_host(&outcome.target), error = %format!("{e:#}"), "https probe error");
-                    vpn.add_https_sample(
-                        HttpsSample {
-                            timestamp: outcome.timestamp,
-                            success: false,
-                        },
-                        history_size,
-                    );
-                }
+            let success = outcome.result.is_ok();
+            if let Err(e) = outcome.result {
+                debug!(vpn = %vpn.name, interface = %vpn.interface, host = probe_host(&outcome.target), error = %format!("{e:#}"), "https probe failed");
             }
+            failed[outcome.vpn_index] += usize::from(!success);
+            record_sample(
+                &mut vpn.https_samples,
+                outcome.timestamp,
+                success,
+                history_size,
+            );
         }
         for ((vpn, failed), completed) in self.metrics.iter_mut().zip(failed).zip(completed) {
             // Пропуск проб на ещё не поднятом интерфейсе не означает восстановление.
@@ -1248,19 +1174,6 @@ impl Monitor {
             vpn.last_https_failed = Some(failed);
         }
     }
-}
-
-fn https_ratio(m: &VpnMetrics) -> Option<f64> {
-    let cutoff = Instant::now() - Duration::from_secs(300);
-    let recent: Vec<_> = m
-        .https_samples
-        .iter()
-        .filter(|s| s.timestamp >= cutoff)
-        .collect();
-    if recent.is_empty() {
-        return None;
-    }
-    Some(recent.iter().filter(|s| s.success).count() as f64 / recent.len() as f64)
 }
 
 pub async fn serve_prometheus(shared: SharedMetrics, port: u16) {
@@ -1330,13 +1243,13 @@ type MetricFmt = fn(&VpnSnapshot) -> Option<String>;
 const METRIC_DEFS: &[(&str, &str, &str, MetricFmt)] = &[
     (
         "vpn_up",
-        "At least one ICMP target replied in the latest probe cycle",
+        "Latest health probe succeeded (ICMP for WG/AWG, HTTPS for Xray)",
         "gauge",
         |s| s.reachable.map(|up| u8::from(up).to_string()),
     ),
     (
         "vpn_probe_age_seconds",
-        "Age of the last completed ICMP probe cycle",
+        "Age of the last completed health probe cycle",
         "gauge",
         |s| {
             s.probed_at
@@ -1391,7 +1304,7 @@ mod tests {
     #[test]
     fn download_response_must_be_a_real_payload() {
         let valid = "200\n1000000\n1250000\napplication/octet-stream";
-        assert_eq!(parse_quality_output(valid).unwrap().mbps, 10.0);
+        assert_eq!(parse_download_mbps(valid).unwrap(), 10.0);
         for invalid in [
             "302\n1000000\n1250000\napplication/octet-stream",
             "204\n0\n0\n",
@@ -1402,7 +1315,7 @@ mod tests {
             "200\n1000000\n100\ntext/html",
             "200\n1000000\n100\napplication/json",
         ] {
-            assert!(parse_quality_output(invalid).is_err(), "{invalid}");
+            assert!(parse_download_mbps(invalid).is_err(), "{invalid}");
         }
     }
 
@@ -1431,15 +1344,12 @@ mod tests {
     }
 
     #[test]
-    fn disabled_upstreams_and_duplicate_downloads_are_excluded() {
+    fn disabled_upstreams_are_excluded_from_metrics() {
         let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
         config.upstream[1].enabled = false;
-        config.monitoring.quality_enabled = true;
-        config.speed_test.enabled = true;
         let monitor = Monitor::new(&config);
         assert_eq!(monitor.snapshot(None).len(), 1);
         assert_eq!(monitor.snapshot(None)[0].name, "primary-awg");
-        assert!(!monitor.config.quality_enabled); // speed_test already downloads
         assert!(monitor.snapshot(None)[0].score.is_none()); // selector disabled
     }
 
@@ -1452,20 +1362,47 @@ mod tests {
             vpn_index: 0,
             timestamp,
             target: "https://test.invalid".into(),
-            result: Ok(HttpsResult {
-                success,
-                error: None,
-            }),
+            result: if success {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("timeout"))
+            },
         };
         let old = Instant::now() - Duration::from_secs(301);
         monitor.apply_https_probes(vec![sample(old, false)]);
         monitor.apply_https_probes(Vec::new());
         assert_eq!(monitor.metrics[0].last_https_failed, Some(1));
         assert_eq!(monitor.metrics[1].last_https_failed, None);
-        assert_eq!(https_ratio(&monitor.metrics[0]), None);
+        assert_eq!(monitor.metrics[0].https_ratio(), None);
         monitor.apply_https_probes(vec![sample(Instant::now(), true)]);
         assert_eq!(monitor.metrics[0].last_https_failed, Some(0));
-        assert_eq!(https_ratio(&monitor.metrics[0]), Some(1.0));
+        assert_eq!(monitor.metrics[0].https_ratio(), Some(1.0));
+    }
+
+    #[test]
+    fn xray_reachability_does_not_create_icmp_metrics_or_a_quality_score() {
+        let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        config.upstream[1].upstream_type = crate::config::UpstreamType::Xray;
+        config.monitoring.selector.enabled = true;
+        let mut monitor = Monitor::new(&config);
+        monitor.set_selector_active(0);
+        for success in [true, false, true] {
+            let outcome = HealthProbeOutcome {
+                vpn_index: 1,
+                results: vec![HealthSample::availability(success)],
+            };
+            assert!(monitor
+                .apply_health_probes(vec![outcome], Some(0))
+                .is_none());
+            let snapshot = monitor.snapshot(Some(0));
+            let xray = &snapshot[1];
+            assert_eq!(xray.reachable, Some(success));
+            assert_eq!(monitor.is_unhealthy(1), !success);
+            assert_eq!(xray.score, None);
+            assert_eq!(xray.ewma_rtt, None);
+            assert_eq!(xray.ewma_loss, None);
+            assert_eq!(xray.ewma_jitter, None);
+        }
     }
 
     #[test]
@@ -1492,7 +1429,7 @@ mod tests {
         assert!(!monitor.backups_unreachable);
 
         for (failed_targets, expected_warning) in [(2, false), (2, true), (2, true), (1, false)] {
-            monitor.metrics[1].update_state(2, failed_targets, &monitor.scoring_config);
+            monitor.metrics[1].update_state(2, failed_targets, &monitor.config.scoring);
             monitor.report_backup_reachability(Some(0));
             assert_eq!(monitor.backups_unreachable, expected_warning);
         }
@@ -1733,6 +1670,20 @@ rtt min/avg/max/mdev = 15.2/15.35/15.5/0.150 ms\n";
     }
 
     #[test]
+    fn probe_history_respects_capacity_and_age() {
+        let now = Instant::now();
+        let mut history = VecDeque::new();
+        assert_eq!(success_ratio(&history, 300), None);
+        record_sample(&mut history, now - Duration::from_secs(600), true, 2);
+        record_sample(&mut history, now, false, 2);
+        assert_eq!(success_ratio(&history, 300), Some(0.0));
+        assert_eq!(success_ratio(&history, 1800), Some(0.5));
+        record_sample(&mut history, now, true, 2);
+        assert_eq!(history.len(), 2);
+        assert_eq!(success_ratio(&history, 1800), Some(0.5));
+    }
+
+    #[test]
     fn history_limit_does_not_preallocate_unbounded_memory() {
         let vpn = VpnMetrics::new("wg1", "test", usize::MAX);
         assert!(vpn.health_samples.capacity() <= 1024);
@@ -1740,7 +1691,7 @@ rtt min/avg/max/mdev = 15.2/15.35/15.5/0.150 ms\n";
     }
 
     #[test]
-    fn selector_initial_pick() {
+    fn selector_waits_for_confirmed_activation() {
         let mut sel = Selector::new(SelectorConfig {
             enabled: true,
             minimum_advantage: 0.10,
@@ -1753,7 +1704,11 @@ rtt min/avg/max/mdev = 15.2/15.35/15.5/0.150 ms\n";
             (1usize, "wg1", 90.0, VpnState::Healthy),
         ];
         assert!(sel.evaluate(&scores).is_none());
-        assert_eq!(sel.active, Some(1));
+        assert_eq!(sel.active, None);
+        sel.set_active(1);
+        sel.clear_active();
+        assert!(sel.evaluate(&scores).is_none());
+        assert_eq!(sel.active, None);
     }
 
     #[test]
@@ -1765,11 +1720,7 @@ rtt min/avg/max/mdev = 15.2/15.35/15.5/0.150 ms\n";
             minimum_hold_secs: 0,
             cooldown_secs: 0,
         });
-        sel.evaluate(&[
-            (0, "wg0", 91.0, VpnState::Healthy),
-            (1, "wg1", 88.0, VpnState::Healthy),
-        ]);
-        assert_eq!(sel.active, Some(0));
+        sel.set_active(0);
         assert!(sel
             .evaluate(&[
                 (0, "wg0", 91.0, VpnState::Healthy),
@@ -1788,11 +1739,7 @@ rtt min/avg/max/mdev = 15.2/15.35/15.5/0.150 ms\n";
             minimum_hold_secs: 0,
             cooldown_secs: 0,
         });
-        sel.evaluate(&[
-            (0, "wg0", 70.0, VpnState::Healthy),
-            (1, "wg1", 90.0, VpnState::Healthy),
-        ]);
-        assert_eq!(sel.active, Some(1));
+        sel.set_active(1);
         let scores = [
             (0, "wg0", 95.0, VpnState::Healthy),
             (1, "wg1", 70.0, VpnState::Healthy),
@@ -1814,11 +1761,7 @@ rtt min/avg/max/mdev = 15.2/15.35/15.5/0.150 ms\n";
             minimum_hold_secs: 0,
             cooldown_secs: 60,
         });
-        sel.evaluate(&[
-            (0, "wg0", 90.0, VpnState::Healthy),
-            (1, "wg1", 70.0, VpnState::Healthy),
-        ]);
-        assert_eq!(sel.active, Some(0));
+        sel.set_active(0);
         let d = sel.evaluate(&[
             (0, "wg0", 0.0, VpnState::Unhealthy),
             (1, "wg1", 70.0, VpnState::Healthy),
