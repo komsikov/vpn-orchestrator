@@ -39,13 +39,36 @@ python3 tests/regression.py
 
 Сценарные тесты подменяют сетевые утилиты и Xray во временной директории и не меняют сеть хоста. Для проверяемого процесса они задают `NO_COLOR=1`, чтобы ANSI-коды не мешали проверять поля логов. Они покрывают failover, запуск без доступного VPN, отключённый NAT, переключение по скорости, откат ошибок маршрутизации и исключение отключённого upstream. Fake Xray с exit 23 проверяет общий backoff при одновременных источниках recovery, доступность stderr, независимость active health-check и сброс после подтверждённого восстановления. Модульные тесты без ожидания реального времени проверяют рост до потолка, границы jitter и насыщение счётчика отказов.
 
+### Проверка веб-панели
+
+Используйте Python 3.11+ с `venv` и Node.js с npm. Python-тесты работают с временными конфигами и подменяют системные команды. Браузерные тесты в Chromium загружают локальные файлы и перехватывают запросы API. Проверяются размеры окна 1280 и 390 пикселей.
+
+```bash
+bash -n admin/install.sh
+python3 -m venv target/admin-venv
+target/admin-venv/bin/python -m pip install --only-binary=:all: -r admin/requirements.txt
+target/admin-venv/bin/python -B -m unittest discover -s tests -p test_admin.py
+node --check admin/static/app.js
+npm install --prefix target/admin-browser --no-save --ignore-scripts --no-audit --no-fund playwright@1.65.1
+target/admin-browser/node_modules/.bin/playwright install --only-shell chromium
+NODE_PATH="$PWD/target/admin-browser/node_modules" node tests/admin_ui.cjs
+```
+
+Из корня репозитория выполните `bash tests/admin_install.sh` для проверки установки в одноразовом Debian 12 с Docker. Сценарий загружает пакеты, проверяет права доступа и unit-файлы, выполняет вход через Waitress и запрос состояния через Unix-сокет с `systemd-socket-activate`. Контейнер запускается без `NET_ADMIN`. Для полной проверки реальных служб и применения профилей нужна отдельная Linux-ВМ с systemd, WireGuard и AmneziaWG.
+
+Команда `python3 -B tests/admin_compose.py` из корня проекта проверяет Docker Compose. Тест собирает оба варианта, проверяет CLI обычного образа, вход, смену выхода, откат при отказе Rust и остановку контейнеров. Он создаёт отдельный проект, использует временные конфиги и подменяет сетевые команды. Контейнеры запускаются с `network_mode: none` без `NET_ADMIN`. Для сборки образов нужен доступ к реестру и источникам зависимостей.
+
+В обоих вариантах `admin/web.py` отправляет JSON-запросы через Unix-сокет. Операции с конфигами и откат реализованы в `admin/helper.py`. В нативной установке запрос запускает systemd, а `SystemdService` управляет службой. В контейнере `admin/managed.py` принимает запросы на сокете и запускает Rust как дочерний процесс через `ChildService`. Сборка `managed` используется в Compose с панелью. Последняя стадия `standalone` сохраняет обычный образ без Python и панели для публикации.
+
 ## GitHub Actions
 
 [Workflow CI](../.github/workflows/ci.yml) запускается при push в `master`, pull request в `master`, отправке тега `v*.*.*`, публикации GitHub Release (включая prerelease), ежедневно в 11:39 UTC и вручную через `workflow_dispatch`. Повторный запуск для того же PR отменяет предыдущий. Сборку с публикацией новый push не прерывает.
 
 1. Задача `Rust checks` на Ubuntu проверяет размер описания Docker Hub и выполняет проверки проекта без sudo.
-2. Задача `Docker image` после проверок собирает корневой Dockerfile для `linux/amd64`. В PR и при ручном запуске из другой ветки выполняется только сборка. Для `master` и тегов `v*` одна сборка публикуется в GHCR и Docker Hub. Оба образа подписываются cosign по digest через GitHub OIDC.
-3. После подписи в зависимости от события могут запускаться отдельные задачи обновления описания Docker Hub и инструкций в GitHub Release.
+2. Задача `Admin panel` параллельно проверяет обработчик, HTTP API, интерфейс в Chromium и установку с активацией через Unix-сокет в Debian.
+3. Задача `Docker Compose` проверяет контейнеры с панелью и без неё.
+4. Задача `Docker image` после всех проверок собирает корневой Dockerfile для `linux/amd64`. В PR и при ручном запуске из другой ветки выполняется только сборка. Для `master` и тегов `v*` одна сборка публикуется в GHCR и Docker Hub. Оба образа подписываются cosign по digest через GitHub OIDC.
+5. После подписи в зависимости от события могут запускаться отдельные задачи обновления описания Docker Hub и инструкций в GitHub Release.
 
 GHCR использует `GITHUB_TOKEN`. Репозиторию нужна запись в соответствующий пакет. Для Docker Hub добавьте в GitHub → Settings → Secrets and variables → Actions два секрета репозитория. В `DOCKERHUB_USERNAME` укажите логин Docker Hub, в `DOCKERHUB_TOKEN` — токен с правом записи в `donakan/vpn-orchestrator`. В PR они не используются. Без этих секретов публикация образа завершится ошибкой авторизации.
 

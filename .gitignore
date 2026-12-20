@@ -12,7 +12,10 @@ __pycache__/
 
 # Конфигурация приложения (примеры с .example под контролем версий)
 /config.toml
-/wireguard/*.conf
+/admin-config.toml
+/config/
+/amnezia/
+/wireguard/
 /xray/*
 !/xray/config.example.json
 

@@ -1,0 +1,18 @@
+services:
+  vpn-orchestrator:
+    build:
+      context: .
+      target: standalone
+    platform: linux/amd64
+    network_mode: host
+    cap_add: [NET_ADMIN]
+    # Для Xray раскомментируйте проброс TUN.
+    # devices:
+    #   - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./config:/etc/vpn-orchestrator
+      - ./wireguard:/etc/wireguard
+      - ./amnezia:/etc/amnezia
+      - ./xray:/etc/xray:ro
+    stop_grace_period: 130s
+    restart: unless-stopped

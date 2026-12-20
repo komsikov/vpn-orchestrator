@@ -3,3 +3,7 @@
 !Cargo.toml
 !Cargo.lock
 !src/**/*.rs
+!admin/worker-requirements.txt
+!admin/helper.py
+!admin/managed.py
+!admin/settings.py

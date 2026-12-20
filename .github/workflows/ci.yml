@@ -71,9 +71,49 @@ jobs:
       - name: Run lifecycle regressions
         run: python3 tests/regression.py
 
+  admin:
+    name: Admin panel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test worker and HTTP API
+        run: |
+          bash -n admin/install.sh
+          python3 -m venv target/admin-venv
+          target/admin-venv/bin/python -m pip install --only-binary=:all: -r admin/requirements.txt
+          target/admin-venv/bin/python -B -m unittest discover -s tests -p test_admin.py
+
+      - name: Test UI in Chromium
+        run: |
+          node --check admin/static/app.js
+          npm install --prefix target/admin-browser --no-save --ignore-scripts --no-audit --no-fund playwright@1.65.1
+          target/admin-browser/node_modules/.bin/playwright install --with-deps --only-shell chromium
+          NODE_PATH="$PWD/target/admin-browser/node_modules" node tests/admin_ui.cjs
+
+      - name: Verify Debian installation and socket activation
+        run: bash tests/admin_install.sh
+
+  compose:
+    name: Docker Compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test standalone and managed containers without host networking
+        run: python3 -B tests/admin_compose.py
+
   docker:
     name: Docker image
-    needs: build
+    needs: [build, admin, compose]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:

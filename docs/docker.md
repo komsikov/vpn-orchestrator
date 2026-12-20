@@ -150,6 +150,8 @@ done
 
 ## Запуск через Docker Compose
 
+[Сборка с веб-панелью](https://github.com/komsikov/vpn-orchestrator/blob/master/docs/admin.md#docker-compose) из исходников. Ниже запуск без панели.
+
 Сохраните файл `compose.yaml` рядом с каталогами конфигурации. Для резервов раскомментируйте соответствующие тома. Для Xray также включите секцию `devices`.
 
 ```yaml

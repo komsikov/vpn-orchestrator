@@ -14,7 +14,7 @@ COPY src/ src/
 RUN touch src/main.rs && cargo build --release --locked
 
 # ── Stage 2: рантайм ────────────────────────────────────────
-FROM alpine:3.24
+FROM alpine:3.24 AS runtime
 
 # Базовые сетевые утилиты + WireGuard + unzip (для Xray)
 RUN apk add --no-cache \
@@ -53,3 +53,16 @@ VOLUME ["/etc/vpn-orchestrator", "/etc/wireguard", "/etc/amnezia", "/etc/xray"]
 
 ENTRYPOINT ["vpn-orchestrator"]
 CMD ["-c", "/etc/vpn-orchestrator/config.toml"]
+
+# Только для Compose с панелью. Worker и Rust работают в одном контейнере.
+FROM runtime AS managed
+WORKDIR /opt/vpn-admin
+COPY admin/worker-requirements.txt ./
+RUN apk add --no-cache python3 py3-pip \
+    && python3 -m pip install --no-cache-dir --only-binary=:all: --target . -r worker-requirements.txt \
+    && apk del py3-pip
+COPY admin/settings.py admin/helper.py admin/managed.py ./
+ENTRYPOINT ["python3", "-EsB", "/opt/vpn-admin/managed.py"]
+
+# Обычные docker build и публикация в реестры сохраняют прежний образ.
+FROM runtime AS standalone

@@ -57,6 +57,17 @@ sudoedit /etc/vpn-orchestrator/config.toml
 sudo /usr/local/bin/vpn-orchestrator -c /etc/vpn-orchestrator/config.toml
 ```
 
+## Веб-панель
+
+Через панель можно выпускать и отзывать клиентские профили WireGuard, проверять состояние сервиса, добавлять и заменять исходящие конфиги WireGuard и AmneziaWG. Для панели нужен входящий WireGuard. Выберите один способ запуска на сервере.
+
+| Вариант | Только оркестратор | Оркестратор с панелью |
+| --- | --- | --- |
+| Linux с systemd | [Установка службы](docs/deployment.md) | [Установка панели на хост](docs/admin.md#установка-на-хосте) |
+| Docker Compose | [Обычный образ](docs/docker.md) или `docker compose -f docker-compose.standalone.yml up -d --build` | [Подготовка конфигов и пароля](docs/admin.md#docker-compose), затем `docker compose up -d --build` |
+
+Оба варианта используют один формат `config.toml` и одни и те же профили VPN. Команды Compose выполняются из корня репозитория после подготовки хоста. Не запускайте несколько экземпляров на одних интерфейсах.
+
 ## Документация
 
 - [Конфигурация и маршрутизация](docs/configuration.md) — все секции TOML, `enabled = false`, NAT, таблицы и WG/Xray-конфиги.
