@@ -58,8 +58,8 @@ health_check_target = "1.1.1.1"
 health_check_timeout = 3
 failover_threshold = 3
 
-# Резерв Xray / 3x-ui. См. xray/config.example.json и docs/configuration.md.
-# Замените демонстрационный outbound. Имя TUN должно совпадать с interface.
+# Резерв Xray / 3x-ui. Настройка TUN — в docs/configuration.md.
+# Если Xray уже запущен, укажите имя его TUN и пропустите config_path.
 # Xray проверяется по HTTPS даже при отключённом мониторинге. Допустим
 # также IPv4-адрес, если у сервера есть действительный сертификат на этот IP.
 # [[upstream]]

@@ -46,7 +46,7 @@ sysctl net.ipv4.ip_forward
 
 - **WireGuard.** Нужна поддержка WireGuard в ядре хоста. Если она собрана модулем, загрузите его командой `sudo modprobe wireguard`.
 - **AmneziaWG.** Установите модуль ядра на хосте и выполните `sudo modprobe amneziawg`. Для загрузки при старте системы выполните `echo amneziawg | sudo tee /etc/modules-load.d/amneziawg.conf`. Проверьте модуль при ошибке `Unknown device type. Protocol not supported`.
-- **Xray.** Проверьте `ls -l /dev/net/tun` и передайте устройство контейнеру. В конфиге Xray нужен TUN inbound с именем из `interface`. Одного SOCKS или HTTP inbound недостаточно. Сохраните обычный маршрут хоста по умолчанию для подключения к VPN-серверам.
+- **Xray.** Для запуска Xray внутри контейнера проверьте `ls -l /dev/net/tun` и передайте устройство контейнеру. В конфиге Xray нужен TUN inbound с именем из `interface`. Одного SOCKS или HTTP inbound недостаточно. Сохраните обычный маршрут хоста по умолчанию для подключения к VPN-серверам.
 
 ## Минимальная конфигурация
 
@@ -61,7 +61,7 @@ vpn-orchestrator/
 │   └── wg1.conf
 ├── amnezia/           # при использовании AmneziaWG
 │   └── awg0.conf
-└── xray/              # при использовании Xray
+└── xray/              # при запуске Xray в контейнере
     └── config.json
 ```
 
@@ -119,7 +119,7 @@ health_check_target = "1.1.1.1"
 enabled = true
 ```
 
-Для 3x-ui скопируйте [шаблон](https://github.com/komsikov/vpn-orchestrator/blob/master/xray/config.example.json) в `xray/config.json` и замените демонстрационный outbound клиентским из панели. [Инструкция и проверка конфига](https://github.com/komsikov/vpn-orchestrator/blob/master/docs/configuration.md#xray-и-3x-ui).
+Для 3x-ui сохраните клиентский JSON-профиль в `xray/config.json` и [настройте TUN по инструкции](https://github.com/komsikov/vpn-orchestrator/blob/master/docs/configuration.md#xray-и-3x-ui). Если Xray уже запущен на хосте, укажите имя его TUN в `interface` и пропустите `config_path`. В этом случае том `./xray` и устройство `/dev/net/tun` контейнеру не нужны.
 
 Нужен хотя бы один включённый выход. Имена и интерфейсы включённых выходов должны быть уникальны. Не используйте интерфейс сервера как выход. `enabled = false` исключает выход из запуска, проверок, таблиц проб и метрик. Если поменялся только TOML, выполните `docker compose restart vpn-orchestrator`. Изменения томов или устройств в Compose применяйте через `docker compose up -d --no-deps vpn-orchestrator`.
 
@@ -150,7 +150,7 @@ done
 
 ## Запуск через Docker Compose
 
-Сохраните файл `compose.yaml` рядом с каталогами конфигурации. Для резервов раскомментируйте соответствующие тома. Для Xray также включите секцию `devices`.
+Сохраните файл `compose.yaml` рядом с каталогами конфигурации. Для резервов, которые запускает оркестратор, раскомментируйте соответствующие тома. Для запуска Xray в контейнере также включите секцию `devices`.
 
 ```yaml
 services:
@@ -165,7 +165,7 @@ services:
       - ./config:/etc/vpn-orchestrator:ro
       - ./wireguard:/etc/wireguard
       # - ./amnezia:/etc/amnezia
-      # - ./xray:/etc/xray
+      # - ./xray:/etc/xray:ro
     environment:
       RUST_LOG: vpn_orchestrator=info
     restart: unless-stopped
@@ -198,7 +198,7 @@ docker run -d \
   donakan/vpn-orchestrator:sha-ad1bfda
 ```
 
-Для AmneziaWG добавьте перед именем образа `-v "$PWD/amnezia:/etc/amnezia"`. Для Xray добавьте `--device /dev/net/tun` и `-v "$PWD/xray:/etc/xray"`. Чтобы выбрать другой конфиг, после имени образа укажите `-c /etc/vpn-orchestrator/custom.toml`.
+Для AmneziaWG добавьте перед именем образа `-v "$PWD/amnezia:/etc/amnezia"`. Для запуска Xray в контейнере добавьте `--device /dev/net/tun` и `-v "$PWD/xray:/etc/xray:ro"`. Чтобы выбрать другой конфиг, после имени образа укажите `-c /etc/vpn-orchestrator/custom.toml`.
 
 ```bash
 docker logs --tail=100 vpn-orchestrator
